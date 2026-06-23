@@ -1,0 +1,9 @@
+# .NET build output
+bin/
+obj/
+
+# Editor / OS
+.vs/
+.idea/
+*.user
+.DS_Store
