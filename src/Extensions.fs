@@ -22,8 +22,10 @@ module Extensions =
 
     let readExtensions (r: Reader) : Extension list =
         let body = r.ReadSubReader 2
+        let seen = System.Collections.Generic.HashSet<int>()
         [ while body.HasMore do
               let t = body.ReadU16()
+              if not (seen.Add t) then AlertProtocol.fail Alert.illegalParameter
               let d = body.ReadVector 2
               yield { ExtType = t; Data = d } ]
 

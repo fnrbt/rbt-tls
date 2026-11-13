@@ -101,47 +101,55 @@ module BclCrypto =
                 pkcs8, share
           DeriveSharedSecret =
             fun priv peerShare ->
-                use dh = ECDiffieHellman.Create()
-                let mutable read = 0
-                dh.ImportPkcs8PrivateKey(ros priv, &read)
-                let mutable q = ECPoint()
-                q.X <- Array.sub peerShare 1 coordLen
-                q.Y <- Array.sub peerShare (1 + coordLen) coordLen
-                let mutable ep = ECParameters()
-                ep.Curve <- curve
-                ep.Q <- q
-                use peer = ECDiffieHellman.Create ep
-                // Raw agreement = the X coordinate, exactly TLS's shared secret.
-                dh.DeriveRawSecretAgreement(peer.PublicKey) }
+                if peerShare.Length <> 1 + 2 * coordLen || peerShare.[0] <> 4uy then
+                    AlertProtocol.fail Alert.illegalParameter
+                try
+                    use dh = ECDiffieHellman.Create()
+                    let mutable read = 0
+                    dh.ImportPkcs8PrivateKey(ros priv, &read)
+                    let mutable q = ECPoint()
+                    q.X <- Array.sub peerShare 1 coordLen
+                    q.Y <- Array.sub peerShare (1 + coordLen) coordLen
+                    let mutable ep = ECParameters()
+                    ep.Curve <- curve
+                    ep.Q <- q
+                    use peer = ECDiffieHellman.Create ep
+                    // Raw agreement = the X coordinate, exactly TLS's shared secret.
+                    dh.DeriveRawSecretAgreement(peer.PublicKey)
+                with
+                | :? ArgumentException
+                | :? CryptographicException -> AlertProtocol.fail Alert.illegalParameter }
 
     let private verifySignature (certDer: byte[]) (scheme: int) (data: byte[]) (signature: byte[]) =
-        let cert = X509CertificateLoader.LoadCertificate certDer
         try
+            use cert = X509CertificateLoader.LoadCertificate certDer
+            let verifyEc hash curveOid =
+                use ec = cert.GetECDsaPublicKey()
+                if isNull ec || ec.ExportParameters(false).Curve.Oid.Value <> curveOid then false
+                else ec.VerifyData(data, signature, hash, DSASignatureFormat.Rfc3279DerSequence)
+            let verifyRsa hash padding =
+                use rsa = cert.GetRSAPublicKey()
+                if isNull rsa then false
+                else rsa.VerifyData(data, signature, hash, padding)
             match scheme with
             | s when s = SignatureScheme.ecdsa_secp256r1_sha256 ->
-                use ec = cert.GetECDsaPublicKey()
-                ec.VerifyData(data, signature, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence)
+                verifyEc HashAlgorithmName.SHA256 "1.2.840.10045.3.1.7"
             | s when s = SignatureScheme.ecdsa_secp384r1_sha384 ->
-                use ec = cert.GetECDsaPublicKey()
-                ec.VerifyData(data, signature, HashAlgorithmName.SHA384, DSASignatureFormat.Rfc3279DerSequence)
+                verifyEc HashAlgorithmName.SHA384 "1.3.132.0.34"
             | s when s = SignatureScheme.ecdsa_secp521r1_sha512 ->
-                use ec = cert.GetECDsaPublicKey()
-                ec.VerifyData(data, signature, HashAlgorithmName.SHA512, DSASignatureFormat.Rfc3279DerSequence)
+                verifyEc HashAlgorithmName.SHA512 "1.3.132.0.35"
             | s when s = SignatureScheme.rsa_pss_rsae_sha256 ->
-                use rsa = cert.GetRSAPublicKey()
-                rsa.VerifyData(data, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pss)
+                verifyRsa HashAlgorithmName.SHA256 RSASignaturePadding.Pss
             | s when s = SignatureScheme.rsa_pss_rsae_sha384 ->
-                use rsa = cert.GetRSAPublicKey()
-                rsa.VerifyData(data, signature, HashAlgorithmName.SHA384, RSASignaturePadding.Pss)
+                verifyRsa HashAlgorithmName.SHA384 RSASignaturePadding.Pss
             | s when s = SignatureScheme.rsa_pss_rsae_sha512 ->
-                use rsa = cert.GetRSAPublicKey()
-                rsa.VerifyData(data, signature, HashAlgorithmName.SHA512, RSASignaturePadding.Pss)
+                verifyRsa HashAlgorithmName.SHA512 RSASignaturePadding.Pss
             | s when s = SignatureScheme.rsa_pkcs1_sha256 ->
-                use rsa = cert.GetRSAPublicKey()
-                rsa.VerifyData(data, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+                verifyRsa HashAlgorithmName.SHA256 RSASignaturePadding.Pkcs1
             | _ -> false
-        finally
-            cert.Dispose()
+        with
+        | :? CryptographicException
+        | :? ArgumentException -> false
 
     /// The assembled provider that the protocol consumes.
     let provider: CryptoProvider =

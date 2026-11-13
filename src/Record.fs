@@ -55,6 +55,10 @@ module Record =
                 None
             else
                 let length = (int buf.[3] <<< 8) ||| int buf.[4]
+                let maximum =
+                    if buf.[0] = ContentType.applicationData then maxFragment + 256
+                    else maxFragment
+                if length > maximum then AlertProtocol.fail Alert.recordOverflow
                 if buf.Count < 5 + length then
                     None
                 else

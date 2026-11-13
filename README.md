@@ -17,7 +17,7 @@ vs `openssl s_server`, our server vs `openssl s_client`).
 ## Run
 
 ```bash
-dotnet run -c Release            # in-memory loopback + resumption + 0-RTT tests
+dotnet run -c Release            # loopback, resumption, 0-RTT, and security regressions
 bash interop/stageA.sh           # 1-RTT handshake vs OpenSSL, both roles
 bash interop/stageB.sh           # mutual TLS (client certs) vs OpenSSL, both roles
 bash interop/stageCD.sh          # PSK resumption + 0-RTT vs OpenSSL, both roles
@@ -33,6 +33,11 @@ dotnet run -c Release -- server 4433 earlydata 2  # issue tickets, accept 0-RTT
 dotnet run -c Release -- resume 127.0.0.1 4433 early  # resume + send 0-RTT data
 ```
 
+The TCP modes are **interop demos**, not production clients: they deliberately
+use `Policy.acceptAny` for self-signed peers. For real server authentication,
+set `VerifyCertificate = Policy.systemDefault host` (or `Policy.server host
+extraAnchors`). Setting `ServerName` only sends SNI; it does not validate identity.
+
 ## Layout (compile order)
 
 | File | Responsibility |
@@ -40,9 +45,9 @@ dotnet run -c Release -- resume 127.0.0.1 4433 early  # resume + send 0-RTT data
 | `src/Bytes.fs` | Big-endian reader/writer, length-prefixed vectors |
 | `src/Constants.fs` | Content/handshake/extension types, cipher suites, groups, signature schemes, alerts |
 | `src/Crypto.fs` | **The crypto-primitive boundary**: `HashProvider`, `AeadProvider`, `KexProvider`, `CryptoProvider` |
+| `src/Alert.fs` | Alert protocol + the internal `FatalAlert` exception |
 | `src/Extensions.fs` | Extension framing + typed builders/parsers (key_share, supported_versions, pre_shared_key, early_data, …) |
 | `src/Messages.fs` | Handshake message bodies (ClientHello … NewSessionTicket) |
-| `src/Alert.fs` | Alert protocol + the internal `FatalAlert` exception |
 | `src/Record.fs` | TLSPlaintext framing, fragmentation, incremental record reader |
 | `src/Transcript.fs` | Handshake transcript hash (with HRR `message_hash` synthesis) |
 | `src/KeySchedule.fs` | HKDF, HKDF-Expand-Label, Derive-Secret, the full secret tree (incl. PSK / early / resumption) |
@@ -51,6 +56,7 @@ dotnet run -c Release -- resume 127.0.0.1 4433 early  # resume + send 0-RTT data
 | `src/Stream.fs` | `System.IO.Stream` adapter that drives a connection over any inner stream |
 | `src/BclCrypto.fs` | Reference primitive adapter (the only file that touches a real cipher) |
 | `src/Policy.fs` | Swappable certificate-validation policies (X509Chain / accept-any) |
+| `src/*Regression.fs` | Deterministic wire, authentication, resumption, certificate, and stream regression checks |
 | `src/Program.fs` | Loopback tests + TCP client/server/resume modes |
 
 ## What is implemented
@@ -68,8 +74,15 @@ dotnet run -c Release -- resume 127.0.0.1 4433 early  # resume + send 0-RTT data
 - **Session resumption (PSK, psk_dhe_ke)**: NewSessionTicket issuance + storage,
   pre_shared_key offer with a correct binder over the partial transcript,
   server-side binder validation, resumed key schedule.
+  Tickets expire on both sides; server resumption also respects the currently
+  enabled cipher suites. The default store evicts expired entries.
 - **0-RTT early data**: client sends early data under `client_early_traffic_secret`,
   `EndOfEarlyData` under the early key, server accepts/decrypts/rejects-and-skips.
+  Both roles enforce ticket byte allowances; the server also applies its current
+  limit. Rejected early data is discarded across HelloRetryRequest, bounded to
+  1 MiB of ciphertext wire bytes (including record headers), not a record count.
+  Client `Start()` rejects early data with an expired ticket or insufficient
+  allowance with `ArgumentException`.
 - **0-RTT anti-replay** (RFC 8446 §8.2, opt-in): a binder-keyed strike register
   plus an `obfuscated_ticket_age` freshness check gate early-data acceptance; a
   replayed flight is rejected (the handshake still completes as 1-RTT). Without
@@ -101,10 +114,13 @@ group operation, a signature) live behind the boundary.
 
 **Certificate validation policy** — a plain `byte[] list -> bool` (DER chain,
 leaf first) passed into `ClientConfig.VerifyCertificate` and
-`ServerConfig.VerifyClientCertificate`. `Policy.fs` ships ready-made choices
-(`Policy.systemDefault` for OS-trust-store X509 chain building,
-`Policy.chain extraAnchors allowUnknownCa` for pinned/self-signed,
-`Policy.acceptAny`/`rejectAll`), and you can supply any function of your own.
+`ServerConfig.VerifyClientCertificate`. For server authentication, use
+`Policy.systemDefault host` (DNS/IP identity plus OS-root trust), or
+`Policy.server host extraAnchors` (also trusts the supplied roots). For
+chain-only validation, such as client authentication, use
+`Policy.chain extraAnchors false`. The `allowUnknownCa = true` option is
+deliberately permissive and is **not** certificate pinning. `Policy.acceptAny`
+and `rejectAll` remain available for explicit test policies.
 
 **Server resumption state** — two interfaces let deployment shape vary without
 touching the protocol:
@@ -112,6 +128,8 @@ touching the protocol:
 - `ITicketStore` (`Issue`/`TryGet`) — `InMemoryTicketStore` for one node; a
   cluster supplies a shared KV, or *stateless self-encrypted tickets* where
   `Issue` seals the state into the ticket identity and `TryGet` unseals it.
+  `StoredTicket.LifetimeSeconds` must be persisted with the ticket state;
+  the connection rejects expired tickets even when an external store returns them.
 - `IAntiReplayCache` (`CheckAndAdd`/`WindowMs`) — `InMemoryAntiReplayCache` for
   one node; a cluster supplies a shared/distributed strike register so a replay
   seen by any node is rejected by all.
@@ -127,3 +145,9 @@ abstract (implement the interface against your infrastructure).
   case.
 - 0-RTT anti-replay (RFC 8446 §8.2) is a *mitigation*, not a guarantee: the
   standing advice is still to put only replay-safe (idempotent) data in 0-RTT.
+- `TlsStream` requires authenticated `close_notify` for clean EOF. Transport EOF
+  without it, including a truncated record, raises `IOException`.
+- Malformed peer cryptographic inputs fail the handshake rather than escaping
+  as primitive-library exceptions. Wire parsers reject oversized records,
+  duplicate extensions, malformed KeyUpdate bodies, invalid hello compression,
+  and trailing hello bytes.

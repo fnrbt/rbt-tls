@@ -12,9 +12,9 @@
     <Compile Include="src/Bytes.fs" />
     <Compile Include="src/Constants.fs" />
     <Compile Include="src/Crypto.fs" />
+    <Compile Include="src/Alert.fs" />
     <Compile Include="src/Extensions.fs" />
     <Compile Include="src/Messages.fs" />
-    <Compile Include="src/Alert.fs" />
     <Compile Include="src/Record.fs" />
     <!-- Key schedule + record protection -->
     <Compile Include="src/Transcript.fs" />
@@ -26,6 +26,9 @@
     <!-- Crypto primitives (external) + policies + demo -->
     <Compile Include="src/BclCrypto.fs" />
     <Compile Include="src/Policy.fs" />
+    <Compile Include="src/WireRegression.fs" />
+    <Compile Include="src/ProtocolRegression.fs" />
+    <Compile Include="src/BoundaryRegression.fs" />
     <Compile Include="src/Program.fs" />
   </ItemGroup>
 

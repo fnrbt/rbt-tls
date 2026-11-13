@@ -39,7 +39,12 @@ module Connection =
           CipherSuite: int
           AgeAdd: uint32
           IssuedAtUnixMs: int64
+          /// Lifetime advertised in the issued NewSessionTicket.
+          LifetimeSeconds: uint32
           MaxEarlyDataSize: int }
+
+    let private ticketAlive now issued lifetime =
+        issued <= now && lifetime > 0u && issued > now - int64 lifetime * 1000L
 
     /// Persistence for resumption PSKs. `Issue` mints a ticket identity for some
     /// state; `TryGet` recovers it. The seam where deployment shape lives: a
@@ -59,12 +64,20 @@ module Connection =
         let map = System.Collections.Concurrent.ConcurrentDictionary<string, StoredTicket>()
         interface ITicketStore with
             member _.Issue(random, ticket) =
+                let now = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                for kv in map do
+                    if not (ticketAlive now kv.Value.IssuedAtUnixMs kv.Value.LifetimeSeconds) then
+                        map.TryRemove kv.Key |> ignore
                 let id = random 32
                 map.[Bytes.toHex id] <- ticket
                 id
             member _.TryGet id =
-                match map.TryGetValue(Bytes.toHex id) with
-                | true, v -> Some v
+                let key = Bytes.toHex id
+                match map.TryGetValue key with
+                | true, v when ticketAlive (System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) v.IssuedAtUnixMs v.LifetimeSeconds -> Some v
+                | true, _ ->
+                    map.TryRemove key |> ignore
+                    None
                 | _ -> None
 
     /// 0-RTT strike register (RFC 8446 §8.2), keyed on the PSK binder (unique per
@@ -136,7 +149,8 @@ module Connection =
           KeyShareGroups: int list option
           /// a previously stored session to resume via PSK
           Resume: ResumableSession option
-          /// 0-RTT data to send with the ClientHello (requires Resume)
+          /// 0-RTT data to send with ClientHello. Start rejects it unless Resume
+          /// is unexpired and its early-data allowance covers the entire payload.
           EarlyData: byte[] option }
 
     /// High-level things that happened while processing a batch of records.
@@ -242,7 +256,21 @@ module Connection =
         let mutable earlyDataAccepted = false
         let mutable earlyKeys: RecordKeys option = None // early-data traffic keys
         let mutable handshakeReadKeys: RecordKeys option = None // server: client_hs (held during early read)
-        let mutable earlySkipBudget = 0 // server: records to skip when 0-RTT rejected
+        // Bound discarded rejected 0-RTT by wire bytes, including record headers.
+        // This 1 MiB cap applies across HRR and the subsequent handshake flight.
+        let mutable earlySkipBudget = 0
+        let mutable earlySkipping = false
+        let mutable earlyBytesReceived = 0
+
+        let startEarlySkipping () =
+            if not earlySkipping then
+                earlySkipBudget <- 1024 * 1024
+                earlySkipping <- true
+
+        let discardEarlyRecord (rc: RawRecord) =
+            let size = rc.Header.Length + rc.Fragment.Length
+            if size > earlySkipBudget then fail Alert.unexpectedMessage
+            earlySkipBudget <- earlySkipBudget - size
 
         let nowMs () = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
 
@@ -405,6 +433,7 @@ module Connection =
                       CipherSuite = cipherSuite
                       AgeAdd = ageAdd
                       IssuedAtUnixMs = nowMs ()
+                      LifetimeSeconds = 7200u
                       MaxEarlyDataSize = serverCfg().MaxEarlyDataSize }
                 let ticketId = store.Issue(crypto.Random, stored)
                 let exts =
@@ -426,9 +455,14 @@ module Connection =
                 let known =
                     identities
                     |> List.mapi (fun i id -> i, store.TryGet id.Identity)
-                    |> List.tryPick (fun (i, st) -> st |> Option.map (fun s -> i, s))
+                    |> List.tryPick (fun (i, st) ->
+                        st |> Option.bind (fun s ->
+                            if ticketAlive (nowMs ()) s.IssuedAtUnixMs s.LifetimeSeconds
+                               && List.contains s.CipherSuite ch.CipherSuites
+                               && List.contains s.CipherSuite (serverCfg().CipherSuites)
+                               && i < binders.Length then Some(i, s) else None))
                 match known with
-                | Some(idx, stored) when List.contains stored.CipherSuite ch.CipherSuites && idx < binders.Length ->
+                | Some(idx, stored) ->
                     let h = crypto.Hash(hashOfCipherSuite stored.CipherSuite)
                     let bindersLen = 2 + (binders |> List.sumBy (fun b -> 1 + b.Length))
                     let truncated = Array.sub raw 0 (raw.Length - bindersLen)
@@ -461,11 +495,17 @@ module Connection =
                 | Some t -> t
                 | None -> fail Alert.illegalParameter
             let ecdhe = (crypto.Kex serverShare.Group).DeriveSharedSecret priv serverShare.KeyExchange
-            // PSK accepted iff the server echoed pre_shared_key.
+            // Only an actually offered identity with the negotiated hash can
+            // authenticate the server without a certificate.
             (match tryFind ExtensionType.preSharedKey sh.Extensions with
-             | Some _ ->
-                 pskAccepted <- true
-                 negotiatedPsk <- offeredPsk
+             | Some e ->
+                 match offeredPsk, clientCfg().Resume with
+                 | Some psk, Some session
+                     when e.Data.Length = 2 && parseSelectedIdentity e.Data = 0
+                          && hashOfCipherSuite session.CipherSuite = hashOfCipherSuite cs ->
+                     pskAccepted <- true
+                     negotiatedPsk <- Some psk
+                 | _ -> fail Alert.illegalParameter
              | None ->
                  pskAccepted <- false
                  negotiatedPsk <- None)
@@ -510,8 +550,8 @@ module Connection =
                     && e.ExtType <> ExtensionType.preSharedKey
                     && e.ExtType <> ExtensionType.earlyData)
             let baseExts = carried @ [ keyShareClientHello [ { Group = g; KeyExchange = share } ] ] @ cookieEcho
-            match clientCfg().Resume with
-            | Some session when hashOfCipherSuite session.CipherSuite = hashOfCipherSuite cs ->
+            match offeredPsk, clientCfg().Resume with
+            | Some _, Some session when hashOfCipherSuite session.CipherSuite = hashOfCipherSuite cs ->
                 // Re-offer the PSK with a binder recomputed over the new
                 // transcript (message_hash(CH1) ++ HelloRetryRequest ++ CH2).
                 let chBase = { ch1 with Extensions = baseExts }
@@ -617,7 +657,10 @@ module Connection =
                 | _ -> true
             // Accept 0-RTT only when resuming, configured, offered, and not a replay.
             earlyDataAccepted <-
-                pskAccepted && earlyDataOffered && serverCfg().MaxEarlyDataSize > 0 && replaySafe ()
+                pskAccepted && earlyDataOffered && serverCfg().MaxEarlyDataSize > 0
+                && selectedIdentityIndex = 0
+                && (selectedTicket |> Option.exists (fun t -> t.MaxEarlyDataSize > 0 && t.CipherSuite = cs))
+                && replaySafe ()
             // Early read keys derive from Transcript-Hash(ClientHello) — compute
             // now, before ServerHello enters the transcript.
             if earlyDataAccepted then
@@ -668,7 +711,7 @@ module Connection =
                 events.Add EarlyDataAccepted
             else
                 if earlyDataOffered then
-                    earlySkipBudget <- 16 // tolerate/ignore rejected 0-RTT records
+                    startEarlySkipping ()
                     events.Add EarlyDataRejected
                 state <-
                     if pskAccepted then S_WaitClientFinished
@@ -759,6 +802,7 @@ module Connection =
                       Extensions = [ supportedVersionsServerHello tls13; keyShareHelloRetry g ] }
                 emitHandshakePlain HandshakeType.serverHello (serializeServerHello hrr)
                 sendCcsOnce ()
+                if earlyDataOffered then startEarlySkipping ()
                 state <- S_WaitClientHello2
 
         let serverHandleClientFinished (body: byte[]) (raw: byte[]) =
@@ -819,11 +863,16 @@ module Connection =
             | Client, C_WaitEncryptedExtensions when msgType = HandshakeType.encryptedExtensions ->
                 transcript.Add raw
                 let exts = parseEncryptedExtensions body
-                if (tryFind ExtensionType.earlyData exts).IsSome then
+                match tryFind ExtensionType.earlyData exts with
+                | Some e ->
+                    if e.Data.Length <> 0 || not earlyDataOffered || not pskAccepted
+                       || clientCfg().Resume.Value.CipherSuite <> cipherSuite then
+                        fail Alert.illegalParameter
                     earlyDataAccepted <- true
                     events.Add EarlyDataAccepted
-                elif earlyDataOffered then
+                | None when earlyDataOffered ->
                     events.Add EarlyDataRejected
+                | None -> ()
                 // A resumed (PSK) server is authenticated by the PSK: no cert flight.
                 state <- if pskAccepted then C_WaitServerFinished else C_WaitCertOrCertReq
             | Client, C_WaitCertOrCertReq when msgType = HandshakeType.certificateRequest ->
@@ -871,7 +920,12 @@ module Connection =
                 processHandshakeMessages ()
             elif innerType = ContentType.applicationData then
                 // 0-RTT data arrives during S_ReadEarlyData, before Connected.
-                if state = Connected || state = S_ReadEarlyData then events.Add(ApplicationData content)
+                if state = S_ReadEarlyData then
+                    let limit = min (serverCfg().MaxEarlyDataSize) selectedTicket.Value.MaxEarlyDataSize
+                    if content.Length > limit - earlyBytesReceived then fail Alert.unexpectedMessage
+                    earlyBytesReceived <- earlyBytesReceived + content.Length
+                    events.Add(ApplicationData content)
+                elif state = Connected then events.Add(ApplicationData content)
                 else fail Alert.unexpectedMessage
             elif innerType = ContentType.alert then
                 handleAlert content
@@ -883,18 +937,23 @@ module Connection =
                 () // middlebox compatibility: ignore
             elif rc.ContentType = ContentType.applicationData then
                 match readKeys with
+                | None when state = S_WaitClientHello2 && earlySkipping -> discardEarlyRecord rc
                 | None -> fail Alert.unexpectedMessage
                 | Some k ->
                     match unprotect k rc.Header rc.Fragment with
-                    | Some(innerType, content) -> routeInner innerType content
-                    | None when earlySkipBudget > 0 ->
-                        // Rejected 0-RTT: ignore undecryptable early-data records.
-                        earlySkipBudget <- earlySkipBudget - 1
+                    | Some(innerType, content) ->
+                        if state <> S_ReadEarlyData then earlySkipping <- false
+                        routeInner innerType content
+                    | None when earlySkipping ->
+                        // Rejected 0-RTT uses a different key and does not
+                        // consume a handshake sequence number.
+                        discardEarlyRecord rc
                     | None -> fail Alert.badRecordMac
             elif rc.ContentType = ContentType.handshake then
                 if readKeys.IsSome then fail Alert.unexpectedMessage
                 else routeInner ContentType.handshake rc.Fragment
             elif rc.ContentType = ContentType.alert then
+                if readKeys.IsSome then fail Alert.unexpectedMessage
                 handleAlert rc.Fragment
             else
                 fail Alert.unexpectedMessage
@@ -924,6 +983,13 @@ module Connection =
         member _.Start() : byte[] =
             if role <> Client then invalidOp "Start() is only valid for a client"
             let cfg = clientCfg ()
+            let resume =
+                cfg.Resume
+                |> Option.filter (fun s -> ticketAlive (nowMs ()) s.ObtainedAtUnixMs s.LifetimeSeconds)
+            match cfg.EarlyData, resume with
+            | Some data, Some session when session.MaxEarlyDataSize > 0 && data.Length <= session.MaxEarlyDataSize -> ()
+            | Some _, _ -> invalidArg "config" "Early data requires a valid ticket with sufficient early-data allowance"
+            | None, _ -> ()
             let shareGroups =
                 match cfg.KeyShareGroups with
                 | Some gs -> gs |> List.filter (fun g -> List.contains g cfg.SupportedGroups)
@@ -947,7 +1013,7 @@ module Connection =
                   LegacySessionId = crypto.Random 32 // non-empty for compat mode
                   CipherSuites = cfg.CipherSuites
                   Extensions = baseExts }
-            match cfg.Resume with
+            match resume with
             | None ->
                 clientHelloMsg <- Some chBase
                 emitHandshakePlain HandshakeType.clientHello (serializeClientHello chBase)

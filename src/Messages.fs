@@ -44,8 +44,11 @@ module Messages =
         let rnd = r.ReadBytes 32
         let sid = r.ReadVector 1
         let suites = readU16List (r.ReadVector 2)
-        r.ReadVector 1 |> ignore // legacy_compression_methods
+        let compression = r.ReadVector 1
+        if compression.Length <> 1 || compression.[0] <> 0uy then
+            AlertProtocol.fail Alert.illegalParameter
         let exts = if r.HasMore then readExtensions r else []
+        if r.HasMore then AlertProtocol.fail Alert.decodeError
         { Random = rnd
           LegacySessionId = sid
           CipherSuites = suites
@@ -75,8 +78,9 @@ module Messages =
         let rnd = r.ReadBytes 32
         let sid = r.ReadVector 1
         let cs = r.ReadU16()
-        r.ReadU8() |> ignore // legacy_compression_method
+        if r.ReadU8() <> 0 then AlertProtocol.fail Alert.illegalParameter
         let exts = if r.HasMore then readExtensions r else []
+        if r.HasMore then AlertProtocol.fail Alert.decodeError
         { Random = rnd
           LegacySessionIdEcho = sid
           CipherSuite = cs
@@ -167,7 +171,12 @@ module Messages =
     let serializeKeyUpdate (requestUpdate: bool) =
         [| (if requestUpdate then 1uy else 0uy) |]
 
-    let parseKeyUpdate (body: byte[]) = body.Length > 0 && body.[0] = 1uy
+    let parseKeyUpdate (body: byte[]) =
+        if body.Length <> 1 then AlertProtocol.fail Alert.decodeError
+        match body.[0] with
+        | 0uy -> false
+        | 1uy -> true
+        | _ -> AlertProtocol.fail Alert.illegalParameter
 
     // ---- NewSessionTicket ------------------------------------------------
 

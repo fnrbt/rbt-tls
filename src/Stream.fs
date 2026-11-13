@@ -48,7 +48,12 @@ module Stream =
 
         let readMore () =
             let n = inner.Read(readScratch, 0, readScratch.Length)
-            if n = 0 then eof <- true else pump (Array.sub readScratch 0 n)
+            if n = 0 then
+                eof <- true
+                if not peerClosed then
+                    raise (IOException "TLS transport closed without close_notify")
+            else
+                pump (Array.sub readScratch 0 n)
 
         /// Block until we have buffered plaintext or hit EOF/peer-close.
         let ensureData () =
@@ -60,8 +65,10 @@ module Stream =
                 elif inbound.Count > 0 then
                     chunk <- inbound.Dequeue()
                     chunkPos <- 0
-                elif peerClosed || eof then
+                elif peerClosed then
                     stop <- true
+                elif eof then
+                    raise (IOException "TLS transport closed without close_notify")
                 else
                     readMore ()
             have

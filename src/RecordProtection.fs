@@ -50,6 +50,7 @@ module RecordProtection =
     /// AEAD aad); `ciphertext` is the encrypted_record. Returns the recovered
     /// inner content type and content, or None on authentication failure.
     let unprotect (k: RecordKeys) (header: byte[]) (ciphertext: byte[]) =
+        if ciphertext.Length > maxFragment + 256 then AlertProtocol.fail Alert.recordOverflow
         match k.Aead.Open k.Key (nonce k.Iv k.Seq) header ciphertext with
         | None -> None
         | Some inner ->
@@ -58,6 +59,7 @@ module RecordProtection =
             let mutable i = inner.Length - 1
             while i >= 0 && inner.[i] = 0uy do
                 i <- i - 1
+            if i > maxFragment then AlertProtocol.fail Alert.recordOverflow
             if i < 0 then None else Some(inner.[i], Array.sub inner 0 i)
 
     /// Encrypt a payload into one or more records, fragmenting at maxFragment.

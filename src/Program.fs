@@ -52,7 +52,7 @@ let private makeClientConfig () =
       CipherSuites = allSuites
       SupportedGroups = [ Constants.NamedGroup.secp256r1 ]
       SupportedSignatureSchemes = clientSchemes
-      VerifyCertificate = Policy.acceptAny // swap in Policy.systemDefault / Policy.chain for real validation
+      VerifyCertificate = Policy.acceptAny // demo only; use Policy.systemDefault host for real server authentication
       ClientCertificate = None
       KeyShareGroups = None
       Resume = None
@@ -220,6 +220,9 @@ let private runLoopback () =
     check "replayed 0-RTT flight rejected (early data not delivered)"
         (not (hasEarly replay) && List.contains EarlyDataRejected replay.Events)
 
+    printfn "== Security regressions =="
+    failures <- failures + WireRegression.run() + ProtocolRegression.run() + BoundaryRegression.run()
+
     printfn "\nRESULT: %s (%d failure(s))" (if failures = 0 then "OK" else "FAILED") failures
     if failures = 0 then 0 else 1
 
@@ -325,10 +328,25 @@ let private runClientResume (host: string) (port: int) (useEarly: bool) =
         tls.DoHandshake()
         let req = Encoding.ASCII.GetBytes "GET / HTTP/1.0\r\n\r\n"
         tls.Write(req, 0, req.Length)
-        let buf = Array.zeroCreate 8192
-        let mutable n = tls.Read(buf, 0, buf.Length)
-        while n > 0 do
-            n <- tls.Read(buf, 0, buf.Length) // drain (also processes NewSessionTickets)
+        if useEarly then
+            // The early-data interop peer uses s_server's interactive mode;
+            // -www cannot be combined with -early_data. Its relay acknowledges
+            // each request after session tickets have been sent.
+            let response = StringBuilder()
+            let mutable finished = false
+            while not finished do
+                let b = tls.ReadByte()
+                if b < 0 then failwith "early-data interop peer closed before acknowledgement"
+                elif b = int '\n' then finished <- true
+                else response.Append(char b) |> ignore
+            if response.ToString() <> "fsssl-interop-response" then
+                failwith "unexpected early-data interop acknowledgement"
+            tls.Shutdown()
+        else
+            let buf = Array.zeroCreate 8192
+            let mutable n = tls.Read(buf, 0, buf.Length)
+            while n > 0 do
+                n <- tls.Read(buf, 0, buf.Length) // drain (also processes NewSessionTickets)
         let sessions = conn.Sessions
         tls.Dispose()
         tcp.Dispose()
@@ -346,7 +364,7 @@ let private runClientResume (host: string) (port: int) (useEarly: bool) =
         let conn2, _ = connect cfg2
         eprintfn "[client] conn 2 resumed=%b earlyAccepted=%b (offered 0-RTT=%b, ticket max_early=%d)"
             conn2.Resumed conn2.EarlyDataWasAccepted useEarly session.MaxEarlyDataSize
-        if conn2.Resumed then 0 else 1
+        if conn2.Resumed && (not useEarly || conn2.EarlyDataWasAccepted) then 0 else 1
 
 [<EntryPoint>]
 let main argv =
