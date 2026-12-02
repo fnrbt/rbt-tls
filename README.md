@@ -38,6 +38,43 @@ use `Policy.acceptAny` for self-signed peers. For real server authentication,
 set `VerifyCertificate = Policy.systemDefault host` (or `Policy.server host
 extraAnchors`). Setting `ServerName` only sends SNI; it does not validate identity.
 
+## DTLS 1.2 (WebRTC subset)
+
+`Fsssl.Dtls.Dtls12.DtlsConnection` implements DTLS 1.2 (RFC 6347) for
+DTLS-SRTP, both roles, sans-IO:
+
+```fsharp
+let cfg = Dtls12.defaultConfig credential (DtlsFingerprint.verifier crypto [ sdpFingerprint ])
+let conn = Dtls12.DtlsConnection.CreateServer(BclCrypto.provider, cfg)   // or CreateClient
+let out = conn.Receive datagram          // { Datagrams; Events }: send Datagrams, act on Events
+// timers: call conn.HandleTimeout() when the clock reaches conn.NextTimeout
+// after HandshakeComplete: conn.SrtpKeys, conn.Send data -> one datagram, conn.Close()
+```
+
+- Suites ECDHE_ECDSA / ECDHE_RSA with AES_128_GCM_SHA256; groups P-256, P-384
+  (no X25519: the BCL has no managed X25519).
+- Mutual authentication against SDP fingerprints (`DtlsFingerprint`), no chain
+  validation. Credentials: `BclCrypto.ecdsaCredential`, `rsaCredential`,
+  `certificateCredential`, `selfSignedEcdsaCredential`.
+- use_srtp, extended_master_secret (required by default), empty
+  renegotiation_info, ec_point_formats, signature_algorithms; RFC 5705
+  exporter (`ExportKeyingMaterial`, `SrtpKeys` for "EXTRACTOR-dtls_srtp").
+- HelloVerifyRequest cookies (server), anti-replay window, MTU-aware
+  fragmentation, reassembly of reordered/duplicated fragments, flight
+  retransmission with exponential backoff on a caller-driven clock.
+- No renegotiation, resumption, compression or legacy suites.
+
+The datagram layer (`DtlsRecord`, `DtlsFlight`) is independent of the 1.2
+handshake so a DTLS 1.3 state machine can reuse it.
+
+```bash
+dotnet run -c Release --project tests/Dtls.Tests            # unit + loopback + BouncyCastle interop
+dotnet run -c Release --project tests/Dtls.Tests -- unit loopback   # without interop
+```
+
+The test project uses BouncyCastle.Cryptography as an independent interop
+peer (test-only; the library does not reference it).
+
 ## Layout (compile order)
 
 | File | Responsibility |
@@ -54,6 +91,13 @@ extraAnchors`). Setting `ServerName` only sends SNI; it does not validate identi
 | `src/RecordProtection.fs` | AEAD seal/open with nonce + sequence-number handling |
 | `src/Connection.fs` | Client + server handshake state machine and public API |
 | `src/Stream.fs` | `System.IO.Stream` adapter that drives a connection over any inner stream |
+| `src/Tls12KeySchedule.fs` | TLS 1.2 PRF, (extended) master secret, key block, Finished, RFC 5705 exporter |
+| `src/Dtls/DtlsRecord.fs` | DTLS record header, epochs, per-epoch `IRecordCipher`, anti-replay window |
+| `src/Dtls/DtlsFlight.fs` | Handshake fragmentation/reassembly, MTU packing, flights, retransmission timer |
+| `src/Dtls/DtlsFingerprint.fs` | SDP certificate fingerprints |
+| `src/Dtls/Dtls12Protection.fs` | DTLS 1.2 AES-GCM record protection (explicit nonce) |
+| `src/Dtls/Dtls12Messages.fs` | DTLS 1.2 handshake messages + 1.2-only extensions |
+| `src/Dtls/Dtls12.fs` | DTLS 1.2 client/server state machine and public API |
 | `src/BclCrypto.fs` | Reference primitive adapter (the only file that touches a real cipher) |
 | `src/Policy.fs` | Swappable certificate-validation policies (X509Chain / accept-any) |
 | `src/*Regression.fs` | Deterministic wire, authentication, resumption, certificate, and stream regression checks |
