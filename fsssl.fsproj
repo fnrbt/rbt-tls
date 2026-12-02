@@ -24,8 +24,10 @@
     <!-- State machine -->
     <Compile Include="src/Connection.fs" />
     <Compile Include="src/Stream.fs" />
-    <!-- TLS 1.2 key schedule (shared by DTLS 1.2) -->
+    <!-- DTLS: datagram layer (version-independent), then the 1.2 handshake -->
     <Compile Include="src/Tls12KeySchedule.fs" />
+    <Compile Include="src/Dtls/DtlsRecord.fs" />
+    <Compile Include="src/Dtls/DtlsFlight.fs" />
     <!-- Crypto primitives (external) + policies + demo -->
     <Compile Include="src/BclCrypto.fs" />
     <Compile Include="src/Policy.fs" />
