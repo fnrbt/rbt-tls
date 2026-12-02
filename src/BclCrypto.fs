@@ -171,3 +171,69 @@ module BclCrypto =
                 | NamedGroup.secp384r1 -> kexNist ECCurve.NamedCurves.nistP384 48
                 | _ -> failwithf "unsupported group 0x%04x" g
           VerifySignature = verifySignature }
+
+    // ---- DTLS credentials -------------------------------------------------
+    // The private-key operation is a primitive, so building a DtlsCredential
+    // from a BCL key lives here rather than in the protocol code.
+
+    open Fsssl.Dtls.Dtls12
+
+    let private hashOfScheme (scheme: int) =
+        match scheme with
+        | s when s = SignatureScheme.ecdsa_secp384r1_sha384
+                 || s = SignatureScheme.rsa_pss_rsae_sha384
+                 || s = SignatureScheme.rsa_pkcs1_sha384 -> HashAlgorithmName.SHA384
+        | s when s = SignatureScheme.ecdsa_secp521r1_sha512
+                 || s = SignatureScheme.rsa_pss_rsae_sha512
+                 || s = SignatureScheme.rsa_pkcs1_sha512 -> HashAlgorithmName.SHA512
+        | _ -> HashAlgorithmName.SHA256
+
+    /// DTLS credential for an ECDSA key + DER certificate chain (leaf first).
+    /// In TLS 1.2 the scheme names the hash only, so any curve can sign; we
+    /// advertise the scheme matching the key's curve.
+    let ecdsaCredential (key: ECDsa) (chain: byte[] list) : DtlsCredential =
+        let scheme =
+            match key.KeySize with
+            | 384 -> SignatureScheme.ecdsa_secp384r1_sha384
+            | 521 -> SignatureScheme.ecdsa_secp521r1_sha512
+            | _ -> SignatureScheme.ecdsa_secp256r1_sha256
+        { CertificateChain = chain
+          SignatureSchemes = [ scheme ]
+          Sign = fun s data -> key.SignData(data, hashOfScheme s, DSASignatureFormat.Rfc3279DerSequence) }
+
+    /// DTLS credential for an RSA key: PKCS#1 v1.5 (what browsers expect in
+    /// DTLS 1.2) and RSA-PSS (rsae), chosen per the peer's signature_algorithms.
+    let rsaCredential (key: RSA) (chain: byte[] list) : DtlsCredential =
+        { CertificateChain = chain
+          SignatureSchemes =
+            [ SignatureScheme.rsa_pkcs1_sha256
+              SignatureScheme.rsa_pss_rsae_sha256
+              SignatureScheme.rsa_pkcs1_sha384
+              SignatureScheme.rsa_pss_rsae_sha384 ]
+          Sign =
+            fun s data ->
+                let padding =
+                    if s = SignatureScheme.rsa_pss_rsae_sha256 || s = SignatureScheme.rsa_pss_rsae_sha384
+                       || s = SignatureScheme.rsa_pss_rsae_sha512 then RSASignaturePadding.Pss
+                    else RSASignaturePadding.Pkcs1
+                key.SignData(data, hashOfScheme s, padding) }
+
+    /// DTLS credential from an X509Certificate2 carrying its private key.
+    let certificateCredential (cert: X509Certificate2) : DtlsCredential =
+        let der = cert.Export X509ContentType.Cert
+        match cert.GetECDsaPrivateKey() with
+        | null ->
+            match cert.GetRSAPrivateKey() with
+            | null -> invalidArg "cert" "certificate has no ECDSA or RSA private key"
+            | rsa -> rsaCredential rsa [ der ]
+        | ec -> ecdsaCredential ec [ der ]
+
+    /// A fresh self-signed ECDSA P-256 certificate (the usual WebRTC identity).
+    /// Returns the credential, the key (owned by the caller) and the DER.
+    let selfSignedEcdsaCredential (commonName: string) =
+        let key = ECDsa.Create(ECCurve.NamedCurves.nistP256)
+        let req = CertificateRequest("CN=" + commonName, key, HashAlgorithmName.SHA256)
+        use cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1.0), DateTimeOffset.UtcNow.AddDays(30.0))
+        let der = cert.Export X509ContentType.Cert
+        ecdsaCredential key [ der ], key, der
+

@@ -28,6 +28,10 @@
     <Compile Include="src/Tls12KeySchedule.fs" />
     <Compile Include="src/Dtls/DtlsRecord.fs" />
     <Compile Include="src/Dtls/DtlsFlight.fs" />
+    <Compile Include="src/Dtls/DtlsFingerprint.fs" />
+    <Compile Include="src/Dtls/Dtls12Protection.fs" />
+    <Compile Include="src/Dtls/Dtls12Messages.fs" />
+    <Compile Include="src/Dtls/Dtls12.fs" />
     <!-- Crypto primitives (external) + policies + demo -->
     <Compile Include="src/BclCrypto.fs" />
     <Compile Include="src/Policy.fs" />
