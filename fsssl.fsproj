@@ -5,6 +5,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <WarningLevel>3</WarningLevel>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
@@ -23,6 +24,8 @@
     <!-- State machine -->
     <Compile Include="src/Connection.fs" />
     <Compile Include="src/Stream.fs" />
+    <!-- TLS 1.2 key schedule (shared by DTLS 1.2) -->
+    <Compile Include="src/Tls12KeySchedule.fs" />
     <!-- Crypto primitives (external) + policies + demo -->
     <Compile Include="src/BclCrypto.fs" />
     <Compile Include="src/Policy.fs" />

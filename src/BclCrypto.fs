@@ -161,6 +161,8 @@ module BclCrypto =
                 | CipherSuite.TLS_AES_128_GCM_SHA256 -> aesGcm 16
                 | CipherSuite.TLS_AES_256_GCM_SHA384 -> aesGcm 32
                 | CipherSuite.TLS_CHACHA20_POLY1305_SHA256 -> chaCha20Poly1305 ()
+                | CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                | CipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -> aesGcm 16
                 | _ -> failwithf "unsupported cipher suite 0x%04x" cs
           Kex =
             fun g ->

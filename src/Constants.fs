@@ -18,12 +18,20 @@ module Constants =
     module HandshakeType =
         let clientHello = 1uy
         let serverHello = 2uy
+        /// DTLS only (RFC 6347 §4.2.1)
+        let helloVerifyRequest = 3uy
         let newSessionTicket = 4uy
         let endOfEarlyData = 5uy
         let encryptedExtensions = 8uy
         let certificate = 11uy
+        /// TLS 1.2 only
+        let serverKeyExchange = 12uy
         let certificateRequest = 13uy
+        /// TLS 1.2 only
+        let serverHelloDone = 14uy
         let certificateVerify = 15uy
+        /// TLS 1.2 only
+        let clientKeyExchange = 16uy
         let finished = 20uy
         let keyUpdate = 24uy
         let messageHash = 254uy
@@ -40,6 +48,8 @@ module Constants =
         let maxFragmentLength = 1
         let statusRequest = 5
         let supportedGroups = 10
+        /// TLS 1.2 only (RFC 8422 §5.1.2)
+        let ecPointFormats = 11
         let signatureAlgorithms = 13
         let useSrtp = 14
         let heartbeat = 15
@@ -48,6 +58,8 @@ module Constants =
         let clientCertificateType = 19
         let serverCertificateType = 20
         let padding = 21
+        /// TLS 1.2 only (RFC 7627)
+        let extendedMasterSecret = 23
         let preSharedKey = 41
         let earlyData = 42
         let supportedVersions = 43
@@ -58,6 +70,8 @@ module Constants =
         let postHandshakeAuth = 49
         let signatureAlgorithmsCert = 50
         let keyShare = 51
+        /// TLS 1.2 only (RFC 5746)
+        let renegotiationInfo = 0xFF01
 
     module CipherSuite =
         [<Literal>]
@@ -66,6 +80,14 @@ module Constants =
         let TLS_AES_256_GCM_SHA384 = 0x1302
         [<Literal>]
         let TLS_CHACHA20_POLY1305_SHA256 = 0x1303
+        // TLS 1.2 / DTLS 1.2 (RFC 5289) — the WebRTC subset.
+        [<Literal>]
+        let TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 = 0xC02B
+        [<Literal>]
+        let TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 = 0xC02F
+        /// RFC 5746 signalling cipher suite value
+        [<Literal>]
+        let TLS_EMPTY_RENEGOTIATION_INFO_SCSV = 0x00FF
 
     module NamedGroup =
         [<Literal>]
