@@ -1,7 +1,7 @@
 namespace Fsssl
 
 /// Reference implementation of the crypto-primitive abstractions, backed by
-/// System.Security.Cryptography. This is deliberately the ONLY place a real
+/// System.Security.Cryptography and OpenSSL for X25519. This is the only place a real
 /// cipher is touched — the entire TLS protocol above is written against the
 /// `Crypto.CryptoProvider` record and never sees a concrete algorithm. Swap
 /// this module out to use a different primitive library.
@@ -120,6 +120,110 @@ module BclCrypto =
                 | :? ArgumentException
                 | :? CryptographicException -> AlertProtocol.fail Alert.illegalParameter }
 
+    // .NET does not expose X25519 through ECDiffieHellman. Use OpenSSL's
+    // EVP implementation for both scalar multiplication and public keys.
+    module private X25519 =
+        open System.Runtime.InteropServices
+
+        [<Literal>]
+        let Lib = "libcrypto.so.3"
+
+        [<DllImport(Lib)>]
+        extern void EVP_PKEY_free(nativeint key)
+        [<DllImport(Lib)>]
+        extern void EVP_PKEY_CTX_free(nativeint ctx)
+        [<DllImport(Lib)>]
+        extern void ERR_clear_error()
+
+        type Key() =
+            inherit SafeHandle(0n, true)
+            override this.IsInvalid = this.handle = 0n
+            override this.ReleaseHandle() =
+                EVP_PKEY_free(this.handle)
+                true
+
+        type Context() =
+            inherit SafeHandle(0n, true)
+            override this.IsInvalid = this.handle = 0n
+            override this.ReleaseHandle() =
+                EVP_PKEY_CTX_free(this.handle)
+                true
+
+        [<DllImport(Lib)>]
+        extern Key EVP_PKEY_new_raw_private_key_ex(nativeint libctx, string algorithm, nativeint properties, byte[] data, unativeint size)
+        [<DllImport(Lib)>]
+        extern Key EVP_PKEY_new_raw_public_key_ex(nativeint libctx, string algorithm, nativeint properties, byte[] data, unativeint size)
+        [<DllImport(Lib)>]
+        extern int EVP_PKEY_get_raw_public_key(Key key, [<Out>] byte[] data, unativeint& size)
+        [<DllImport(Lib)>]
+        extern Context EVP_PKEY_CTX_new_from_pkey(nativeint libctx, Key key, nativeint properties)
+        [<DllImport(Lib)>]
+        extern int EVP_PKEY_derive_init(Context ctx)
+        [<DllImport(Lib)>]
+        extern int EVP_PKEY_derive_set_peer(Context ctx, Key peer)
+        [<DllImport(Lib)>]
+        extern int EVP_PKEY_derive(Context ctx, [<Out>] byte[] data, unativeint& size)
+
+        let private fail description =
+            // Do not leave a failed agreement on the thread's OpenSSL error queue.
+            ERR_clear_error()
+            AlertProtocol.fail description
+
+        let private privateKey (priv: byte[]) =
+            if priv.Length <> 32 then AlertProtocol.fail Alert.illegalParameter
+            let key = EVP_PKEY_new_raw_private_key_ex(0n, "X25519", 0n, priv, 32un)
+            if key.IsInvalid then fail Alert.internalError
+            key
+
+        let private publicKey priv =
+            use key = privateKey priv
+            let share = Array.zeroCreate 32
+            let mutable size = 32un
+            if EVP_PKEY_get_raw_public_key(key, share, &size) <> 1 || size <> 32un then
+                fail Alert.internalError
+            share
+
+        let private zero = Array.zeroCreate<byte> 32
+
+        let private derive priv (share: byte[]) =
+            if share.Length <> 32 then AlertProtocol.fail Alert.illegalParameter
+            use key = privateKey priv
+            use peer = EVP_PKEY_new_raw_public_key_ex(0n, "X25519", 0n, share, 32un)
+            if peer.IsInvalid then fail Alert.illegalParameter
+            use ctx = EVP_PKEY_CTX_new_from_pkey(0n, key, 0n)
+            if ctx.IsInvalid || EVP_PKEY_derive_init(ctx) <> 1 then fail Alert.internalError
+            let secret = Array.zeroCreate 32
+            let mutable size = 32un
+            if EVP_PKEY_derive_set_peer(ctx, peer) <> 1
+               || EVP_PKEY_derive(ctx, secret, &size) <> 1
+               || size <> 32un
+               || CryptographicOperations.FixedTimeEquals(ros secret, ros zero) then
+                CryptographicOperations.ZeroMemory(spn secret)
+                fail Alert.illegalParameter
+            secret
+
+        let supported () =
+            // A present libcrypto can still disable X25519 by provider policy.
+            // The fixed input is clamped by EVP, as for any RFC 7748 scalar.
+            try
+                derive zero (publicKey zero) |> ignore
+                true
+            with
+            | :? DllNotFoundException
+            | :? EntryPointNotFoundException
+            | :? BadImageFormatException
+            | AlertProtocol.FatalAlert _ -> false
+
+        let kex: KexProvider =
+            { GenerateKeyPair = fun () ->
+                let priv = RandomNumberGenerator.GetBytes 32
+                priv, publicKey priv
+              DeriveSharedSecret = derive }
+
+    /// Available on Linux with OpenSSL 3 (libcrypto.so.3) and an enabled
+    /// X25519 provider. Otherwise offer only the BCL-backed NIST groups.
+    let x25519Supported = OperatingSystem.IsLinux() && X25519.supported ()
+
     let private verifySignature (certDer: byte[]) (scheme: int) (data: byte[]) (signature: byte[]) =
         try
             use cert = X509CertificateLoader.LoadCertificate certDer
@@ -146,6 +250,10 @@ module BclCrypto =
                 verifyRsa HashAlgorithmName.SHA512 RSASignaturePadding.Pss
             | s when s = SignatureScheme.rsa_pkcs1_sha256 ->
                 verifyRsa HashAlgorithmName.SHA256 RSASignaturePadding.Pkcs1
+            | s when s = SignatureScheme.rsa_pkcs1_sha384 ->
+                verifyRsa HashAlgorithmName.SHA384 RSASignaturePadding.Pkcs1
+            | s when s = SignatureScheme.rsa_pkcs1_sha512 ->
+                verifyRsa HashAlgorithmName.SHA512 RSASignaturePadding.Pkcs1
             | _ -> false
         with
         | :? CryptographicException
@@ -158,15 +266,20 @@ module BclCrypto =
           Aead =
             fun cs ->
                 match cs with
-                | CipherSuite.TLS_AES_128_GCM_SHA256 -> aesGcm 16
-                | CipherSuite.TLS_AES_256_GCM_SHA384 -> aesGcm 32
-                | CipherSuite.TLS_CHACHA20_POLY1305_SHA256 -> chaCha20Poly1305 ()
+                | CipherSuite.TLS_AES_128_GCM_SHA256
                 | CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
                 | CipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -> aesGcm 16
+                | CipherSuite.TLS_AES_256_GCM_SHA384
+                | CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                | CipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 -> aesGcm 32
+                | CipherSuite.TLS_CHACHA20_POLY1305_SHA256
+                | CipherSuite.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                | CipherSuite.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 -> chaCha20Poly1305 ()
                 | _ -> failwithf "unsupported cipher suite 0x%04x" cs
           Kex =
             fun g ->
                 match g with
+                | NamedGroup.x25519 when x25519Supported -> X25519.kex
                 | NamedGroup.secp256r1 -> kexNist ECCurve.NamedCurves.nistP256 32
                 | NamedGroup.secp384r1 -> kexNist ECCurve.NamedCurves.nistP384 48
                 | _ -> failwithf "unsupported group 0x%04x" g

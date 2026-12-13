@@ -9,35 +9,11 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Wire layer -->
-    <Compile Include="src/Bytes.fs" />
-    <Compile Include="src/Constants.fs" />
-    <Compile Include="src/Crypto.fs" />
-    <Compile Include="src/Alert.fs" />
-    <Compile Include="src/Extensions.fs" />
-    <Compile Include="src/Messages.fs" />
-    <Compile Include="src/Record.fs" />
-    <!-- Key schedule + record protection -->
-    <Compile Include="src/Transcript.fs" />
-    <Compile Include="src/KeySchedule.fs" />
-    <Compile Include="src/RecordProtection.fs" />
-    <!-- State machine -->
-    <Compile Include="src/Connection.fs" />
-    <Compile Include="src/Stream.fs" />
-    <!-- DTLS: datagram layer (version-independent), then the 1.2 handshake -->
-    <Compile Include="src/Tls12KeySchedule.fs" />
-    <Compile Include="src/Dtls/DtlsRecord.fs" />
-    <Compile Include="src/Dtls/DtlsFlight.fs" />
-    <Compile Include="src/Dtls/DtlsFingerprint.fs" />
-    <Compile Include="src/Dtls/Dtls12Protection.fs" />
-    <Compile Include="src/Dtls/Dtls12Messages.fs" />
-    <Compile Include="src/Dtls/Dtls12.fs" />
-    <!-- Crypto primitives (external) + policies + demo -->
-    <Compile Include="src/BclCrypto.fs" />
-    <Compile Include="src/Policy.fs" />
+    <ProjectReference Include="src/Rbt.Tls.fsproj" />
     <Compile Include="src/WireRegression.fs" />
     <Compile Include="src/ProtocolRegression.fs" />
     <Compile Include="src/BoundaryRegression.fs" />
+    <Compile Include="src/NegotiationRegression.fs" />
     <Compile Include="src/Program.fs" />
   </ItemGroup>
 

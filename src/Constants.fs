@@ -80,14 +80,30 @@ module Constants =
         let TLS_AES_256_GCM_SHA384 = 0x1302
         [<Literal>]
         let TLS_CHACHA20_POLY1305_SHA256 = 0x1303
-        // TLS 1.2 / DTLS 1.2 (RFC 5289) — the WebRTC subset.
+        // TLS 1.2 / DTLS 1.2 (RFC 5289, RFC 7905).
         [<Literal>]
         let TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 = 0xC02B
         [<Literal>]
+        let TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 = 0xC02C
+        [<Literal>]
         let TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 = 0xC02F
+        [<Literal>]
+        let TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 = 0xC030
+        [<Literal>]
+        let TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 = 0xCCA8
+        [<Literal>]
+        let TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 = 0xCCA9
         /// RFC 5746 signalling cipher suite value
         [<Literal>]
         let TLS_EMPTY_RENEGOTIATION_INFO_SCSV = 0x00FF
+
+    let tls12CipherSuites: int list =
+        [ CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+          CipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+          CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+          CipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+          CipherSuite.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+          CipherSuite.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 ]
 
     module NamedGroup =
         [<Literal>]
@@ -174,10 +190,12 @@ module Constants =
         | SHA256
         | SHA384
 
-    /// Each TLS 1.3 cipher suite fixes its transcript-hash / HKDF hash.
+    /// TLS 1.2 PRF / Finished hash or TLS 1.3 transcript / HKDF hash.
     let hashOfCipherSuite (cs: int) =
         match cs with
-        | 0x1302 -> SHA384
+        | CipherSuite.TLS_AES_256_GCM_SHA384
+        | CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        | CipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 -> SHA384
         | _ -> SHA256
 
     /// The 32-byte ServerHello.random sentinel that marks a HelloRetryRequest

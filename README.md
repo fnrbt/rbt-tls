@@ -1,6 +1,6 @@
-# fsssl — TLS 1.3 in F#
+# Rbt.Tls — TLS 1.2 and 1.3 in F#
 
-A from-scratch implementation of the TLS 1.3 protocol (RFC 8446) in F#:
+A from-scratch implementation of TLS (RFC 5246 and RFC 8446) in F#:
 the record layer, handshake state machine, message/extension wire formats,
 key schedule, AEAD record protection, session resumption and 0-RTT —
 **everything except the cryptographic primitives**.
@@ -14,10 +14,39 @@ actually runs — swap it for any primitive library.
 Interoperability is verified against **OpenSSL 3.5** in both roles (our client
 vs `openssl s_server`, our server vs `openssl s_client`).
 
+## Connecting
+
+Reference `Rbt.Tls` (`src/Rbt.Tls.fsproj`, .NET 10). Create one client per trust
+context, not one per connection. Over a connected TCP stream or proxy tunnel:
+
+```fsharp
+let client = Fsssl.AsyncStream.Client([ "http/1.1" ])
+let connect host port stream cancellationToken =
+    client.ConnectAsync(host, port, stream, cancellationToken)
+```
+
+The returned task completes with a full-duplex `Stream` that owns its transport.
+On handshake failure the caller still owns the transport. The client verifies
+DNS/IP SAN, system trust and server authentication purpose, without certificate
+downloads or revocation checks. It offers only the protocols supplied for ALPN.
+TLS 1.3 tickets are single-use, scoped to host and port and bounded by certificate
+expiry, ticket lifetime and 24 hours since full authentication. No automatic 0-RTT.
+
+For explicit policy or a server, pass `applicationProtocols` to
+`Connection.TlsConnection.CreateClient` or `CreateServer` and use
+`AsyncStream.authenticate connection stream cancellationToken`. Inspect
+`NegotiatedVersion`, `NegotiatedApplicationProtocol` and `Resumed` on the connection.
+Cipher suites enable their respective versions. TLS 1.2 requires ECDHE, extended
+master secret, secure renegotiation signalling and AEAD with ECDSA or RSA
+authentication. No renegotiation, TLS 1.2 tickets or TLS 1.2 client certificates.
+A server configured to require client authentication rejects TLS 1.2.
+There is no retry with weaker settings after a failed handshake.
+
 ## Run
 
 ```bash
 dotnet run -c Release            # loopback, resumption, 0-RTT, and security regressions
+bash interop/negotiation.sh      # TLS 1.2/1.3, ALPN, AEAD suites, resumption
 bash interop/stageA.sh           # 1-RTT handshake vs OpenSSL, both roles
 bash interop/stageB.sh           # mutual TLS (client certs) vs OpenSSL, both roles
 bash interop/stageCD.sh          # PSK resumption + 0-RTT vs OpenSSL, both roles
@@ -52,7 +81,7 @@ let out = conn.Receive datagram          // { Datagrams; Events }: send Datagram
 ```
 
 - Suites ECDHE_ECDSA / ECDHE_RSA with AES_128_GCM_SHA256; groups P-256, P-384
-  (no X25519: the BCL has no managed X25519).
+  for the WebRTC profile.
 - Mutual authentication against SDP fingerprints (`DtlsFingerprint`), no chain
   validation. Credentials: `BclCrypto.ecdsaCredential`, `rsaCredential`,
   `certificateCredential`, `selfSignedEcdsaCredential`.
@@ -136,8 +165,7 @@ peer (test-only; the library does not reference it).
 - **Post-handshake**: KeyUpdate (with peer-update request), NewSessionTicket,
   application data, alerts, close_notify.
 - **Cipher suites**: AES-128-GCM-SHA256, AES-256-GCM-SHA384,
-  ChaCha20-Poly1305-SHA256. **Groups**: secp256r1 and secp384r1 in the reference
-  adapter (the protocol is group-agnostic; add a `KexProvider` for x25519 etc.).
+  ChaCha20-Poly1305-SHA256. **Groups**: X25519 where available, P-256 and P-384.
 
 ## The two pluggable seams
 
@@ -183,10 +211,8 @@ abstract (implement the interface against your infrastructure).
 
 ## Notes / limits
 
-- The reference adapter implements secp256r1 + secp384r1 ECDHE and
-  ECDSA/RSA-PSS verify; .NET exposes no managed X25519, so OpenSSL interop pins
-  `-groups P-256`/`P-384`. Adding x25519 is just another `KexProvider` + verify
-  case.
+- `BclCrypto.x25519Supported` probes OpenSSL 3 EVP (`libcrypto.so.3`) on Linux.
+  Without that primitive the default client advertises only P-256 and P-384.
 - 0-RTT anti-replay (RFC 8446 §8.2) is a *mitigation*, not a guarantee: the
   standing advice is still to put only replay-safe (idempotent) data in 0-RTT.
 - `TlsStream` requires authenticated `close_notify` for clean EOF. Transport EOF

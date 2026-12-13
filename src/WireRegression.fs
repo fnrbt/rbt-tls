@@ -25,6 +25,20 @@ module WireRegression =
                     false
                 with FatalAlert actual when actual = description -> true
             if not rejected then failwithf "expected TLS alert %d" description
+        if BclCrypto.x25519Supported then
+            let kex = BclCrypto.provider.Kex NamedGroup.x25519
+            let alice = System.Convert.FromHexString "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+            let bobShare = System.Convert.FromHexString "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+            check "X25519 agrees on the RFC 7748 section 6.1 shared secret" (fun () ->
+                let expected = System.Convert.FromHexString "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+                if kex.DeriveSharedSecret alice bobShare <> expected then
+                    failwith "incorrect X25519 shared secret")
+            check "X25519 rejects malformed and low-order shares" (fun () ->
+                let one = Array.zeroCreate 32
+                one.[0] <- 1uy
+                for share in [ Array.zeroCreate 31; Array.zeroCreate 33; Array.zeroCreate 32; one ] do
+                    rejects Alert.illegalParameter (fun () -> kex.DeriveSharedSecret alice share |> ignore)
+                rejects Alert.illegalParameter (fun () -> kex.DeriveSharedSecret (Array.zeroCreate 31) bobShare |> ignore))
         let hello compression extensions =
             let w = Writer()
             w.WriteU16 legacyVersionTls12

@@ -1,6 +1,6 @@
 module Fsssl.Program
 
-/// Demo / test driver. Three modes:
+/// Demo / test driver. The probe modes use loopback and explicit trust for interop/negotiation.sh.
 ///   (no args)            in-memory loopback smoke test (client <-> server)
 ///   client <host> <port> TLS client over TCP (interop: vs `openssl s_server`)
 ///   server <port>        TLS server over TCP   (interop: vs `openssl s_client`)
@@ -28,13 +28,7 @@ let private clientSchemes =
 
 let private crypto = BclCrypto.provider
 
-/// Server config backed by a freshly minted self-signed P-256 certificate.
-let private makeServerConfig suites =
-    let key = ECDsa.Create(ECCurve.NamedCurves.nistP256)
-    let req = CertificateRequest("CN=fsssl.example", key, HashAlgorithmName.SHA256)
-    use cert =
-        req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1.0), DateTimeOffset.UtcNow.AddYears(1))
-    let der = cert.Export(X509ContentType.Cert)
+let private ecServerConfig suites der (key: ECDsa) =
     { Certificate = [ der ]
       SignatureScheme = Constants.SignatureScheme.ecdsa_secp256r1_sha256
       Sign = fun data -> key.SignData(data, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence)
@@ -42,10 +36,18 @@ let private makeServerConfig suites =
       SupportedGroups = [ Constants.NamedGroup.secp256r1 ]
       SupportedSignatureSchemes = [ Constants.SignatureScheme.ecdsa_secp256r1_sha256 ]
       RequestClientCertificate = false
-      VerifyClientCertificate = Policy.acceptAny
+      VerifyClientCertificate = Policy.rejectAll
       Tickets = None
       MaxEarlyDataSize = 0
       AntiReplay = None }
+
+/// Server config backed by a freshly minted self-signed P-256 certificate.
+let private makeServerConfig suites =
+    let key = ECDsa.Create(ECCurve.NamedCurves.nistP256)
+    let req = CertificateRequest("CN=fsssl.example", key, HashAlgorithmName.SHA256)
+    use cert =
+        req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1.0), DateTimeOffset.UtcNow.AddYears(1))
+    ecServerConfig suites cert.RawData key
 
 let private makeClientConfig () =
     { ServerName = Some "fsssl.example"
@@ -222,6 +224,7 @@ let private runLoopback () =
 
     printfn "== Security regressions =="
     failures <- failures + WireRegression.run() + ProtocolRegression.run() + BoundaryRegression.run()
+    failures <- failures + NegotiationRegression.run()
 
     printfn "\nRESULT: %s (%d failure(s))" (if failures = 0 then "OK" else "FAILED") failures
     if failures = 0 then 0 else 1
@@ -366,9 +369,71 @@ let private runClientResume (host: string) (port: int) (useEarly: bool) =
             conn2.Resumed conn2.EarlyDataWasAccepted useEarly session.MaxEarlyDataSize
         if conn2.Resumed && (not useEarly || conn2.EarlyDataWasAccepted) then 0 else 1
 
+let private probeProtocols = [ "http/1.1" ]
+
+let private reportProbe (conn: TlsConnection) =
+    if conn.NegotiatedApplicationProtocol <> Some "http/1.1" then failwith "ALPN negotiation failed"
+    printfn "version=%04x suite=%04x alpn=http/1.1 resumed=%b" conn.NegotiatedVersion conn.NegotiatedCipherSuite conn.Resumed
+
+let private probeClient (port: int) (anchor: string) reconnect =
+    use root = X509CertificateLoader.LoadCertificateFromFile anchor
+    let connect session =
+        let cfg =
+            { AsyncStream.clientConfig "localhost" with
+                VerifyCertificate = Policy.server "localhost" [ root.RawData ]
+                Resume = session }
+        use tcp = new TcpClient()
+        tcp.Connect(IPAddress.Loopback, port)
+        use net = tcp.GetStream()
+        let conn = TlsConnection.CreateClient(crypto, cfg, applicationProtocols = probeProtocols)
+        use tls = new TlsStream(conn, net, true)
+        tls.DoHandshake()
+        reportProbe conn
+        if conn.Resumed <> Option.isSome session then failwith "unexpected PSK status"
+        let request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"B
+        tls.Write(request, 0, request.Length)
+        use reader = new IO.StreamReader(tls, Encoding.ASCII)
+        match reader.ReadLine() with
+        | line when not (isNull line) && (line.StartsWith("HTTP/1.0 200 ") || line.StartsWith("HTTP/1.1 200 ")) -> ()
+        | line -> failwithf "unexpected OpenSSL response: %s" line
+        while reader.ReadLine() <> null do ()
+        conn.Sessions
+    let sessions = connect None
+    if reconnect then connect (Some(List.head sessions)) |> ignore
+    0
+
+let private probeServer (certPem: string) (keyPem: string) =
+    use cert = X509Certificate2.CreateFromPemFile(certPem, keyPem)
+    use key = cert.GetECDsaPrivateKey()
+    let cfg =
+        { ecServerConfig (allSuites @ Constants.tls12CipherSuites) cert.RawData key with
+            SupportedGroups = (AsyncStream.clientConfig "localhost").SupportedGroups }
+    use listener = new TcpListener(IPAddress.Loopback, 0)
+    listener.Start()
+    printfn "port=%d" (listener.LocalEndpoint :?> IPEndPoint).Port
+    use tcp = listener.AcceptTcpClient()
+    use net = tcp.GetStream()
+    let conn = TlsConnection.CreateServer(crypto, cfg, applicationProtocols = probeProtocols)
+    use tls = new TlsStream(conn, net, false)
+    tls.DoHandshake()
+    reportProbe conn
+    let request = "ping\n"B
+    let buf = Array.zeroCreate request.Length
+    tls.ReadExactly(buf, 0, buf.Length)
+    if buf <> request then failwith "wrong probe request"
+    let response = "pong\n"B
+    tls.Write(response, 0, response.Length)
+    0
+
 [<EntryPoint>]
 let main argv =
     match argv with
+    | [| "probe-client"; port; anchor |] -> probeClient (int port) anchor false
+    | [| "probe-client"; port; anchor; "reconnect" |] -> probeClient (int port) anchor true
+    | [| "probe-server"; certPem; keyPem |] -> probeServer certPem keyPem
+    | [| "probe-groups" |] ->
+        printfn "%s" (if BclCrypto.x25519Supported then "X25519" else "P-256")
+        0
     | [| "client"; host; port |] -> runClient host (int port) None
     | [| "client"; host; port; certPem; keyPem |] -> runClient host (int port) (Some(loadEcCredential certPem keyPem))
     | [| "clienthrr"; host; port |] -> runClientHrr host (int port)

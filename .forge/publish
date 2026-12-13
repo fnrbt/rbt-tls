@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Pack only the library and publish via the Forge sandbox's scoped credential."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import urllib.request
+import urllib.parse
+import uuid
+
+version = os.environ['FORGE_VERSION']
+sha = os.environ['FORGE_SOURCE_SHA']
+source = os.environ['FORGE_PACKAGE_SOURCE']
+key = json.loads(os.environ.pop('FORGE_PACKAGE_API_KEYS'))['Rbt.Tls']
+with tempfile.TemporaryDirectory() as work:
+    env = dict(os.environ, TMPDIR=work, TMP=work, TEMP=work)
+    subprocess.run(['dotnet', 'pack', 'src/Rbt.Tls.fsproj', '-c', 'Release', '-o', work,
+                    f'-p:Version={version}', f'-p:RepositoryCommit={sha}', '-p:ContinuousIntegrationBuild=true'],
+                   env=env, check=True)
+    package = Path(work) / f'Rbt.Tls.{version}.nupkg'
+    with urllib.request.urlopen(source, timeout=30) as response:
+        resources = json.load(response)['resources']
+    for resource in resources:
+        types = resource['@type']
+        if isinstance(types, str):
+            types = [types]
+        if any(t.split('/')[0] == 'PackagePublish' for t in types):
+            endpoint = urllib.parse.urljoin(source, resource['@id'])
+            break
+    else:
+        raise SystemExit('Missing NuGet PackagePublish endpoint')
+    boundary = 'ForgePackage' + uuid.uuid4().hex
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="package"; filename="{package.name}"\r\n'
+            'Content-Type: application/octet-stream\r\n\r\n').encode() + package.read_bytes() + f'\r\n--{boundary}--\r\n'.encode()
+    request = urllib.request.Request(endpoint, method='PUT', data=body, headers={
+        'Content-Type': f'multipart/form-data; boundary={boundary}',
+        'X-NuGet-ApiKey': key, 'X-Forge-Source-Sha': sha, 'X-Forge-Version-Mode': 'explicit',
+    })
+    with urllib.request.urlopen(request, timeout=180) as result:
+        print(f'{package.name}: {result.status}')

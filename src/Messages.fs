@@ -40,9 +40,10 @@ module Messages =
 
     let parseClientHello (body: byte[]) =
         let r = Reader(body)
-        r.ReadU16() |> ignore // legacy_version
+        if r.ReadU16() <> legacyVersionTls12 then AlertProtocol.fail Alert.protocolVersion
         let rnd = r.ReadBytes 32
         let sid = r.ReadVector 1
+        if sid.Length > 32 then AlertProtocol.fail Alert.illegalParameter
         let suites = readU16List (r.ReadVector 2)
         let compression = r.ReadVector 1
         if compression.Length <> 1 || compression.[0] <> 0uy then
@@ -74,9 +75,10 @@ module Messages =
 
     let parseServerHello (body: byte[]) =
         let r = Reader(body)
-        r.ReadU16() |> ignore // legacy_version
+        if r.ReadU16() <> legacyVersionTls12 then AlertProtocol.fail Alert.protocolVersion
         let rnd = r.ReadBytes 32
         let sid = r.ReadVector 1
+        if sid.Length > 32 then AlertProtocol.fail Alert.illegalParameter
         let cs = r.ReadU16()
         if r.ReadU8() <> 0 then AlertProtocol.fail Alert.illegalParameter
         let exts = if r.HasMore then readExtensions r else []

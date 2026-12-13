@@ -1,6 +1,6 @@
 namespace Fsssl
 
-/// The TLS 1.3 connection state machine (RFC 8446 §4, §7) for both the client
+/// The negotiating TLS 1.2 / 1.3 connection state machine for both the client
 /// and the server. It is byte-in / byte-out: feed it records received from the
 /// transport, get back records to send plus high-level events. All record
 /// protection, key scheduling and message framing are delegated to the modules
@@ -39,6 +39,8 @@ module Connection =
           CipherSuite: int
           AgeAdd: uint32
           IssuedAtUnixMs: int64
+          ServerName: byte[] option
+          ApplicationProtocol: string option
           /// Lifetime advertised in the issued NewSessionTicket.
           LifetimeSeconds: uint32
           MaxEarlyDataSize: int }
@@ -108,6 +110,8 @@ module Connection =
           Ticket: byte[]
           AgeAdd: uint32
           ObtainedAtUnixMs: int64
+          ServerName: string option
+          ApplicationProtocol: string option
           LifetimeSeconds: uint32
           MaxEarlyDataSize: int }
 
@@ -183,6 +187,7 @@ module Connection =
         | S_WaitClientCert
         | S_WaitClientCertVerify
         | S_WaitClientFinished
+        | Handshaking12
         | Connected
         | Closed
 
@@ -201,7 +206,12 @@ module Connection =
               [| 0uy |]
               transcriptHash ]
 
-    type TlsConnection private (role: Role, crypto: CryptoProvider, serverCfgOpt: ServerConfig option, clientCfgOpt: ClientConfig option) =
+    let private checkSignature schemes scheme =
+        if not (List.contains scheme schemes) || scheme = SignatureScheme.rsa_pkcs1_sha256 ||
+           scheme = SignatureScheme.rsa_pkcs1_sha384 || scheme = SignatureScheme.rsa_pkcs1_sha512 then
+            fail Alert.illegalParameter
+
+    type TlsConnection private (role: Role, crypto: CryptoProvider, serverCfgOpt: ServerConfig option, clientCfgOpt: ClientConfig option, protocols: string list) =
 
         // --- transport buffers ---
         let records = RecordReader()
@@ -213,6 +223,19 @@ module Connection =
         // --- negotiated parameters ---
         let mutable state = match role with Client -> C_WaitServerHello | Server -> S_WaitClientHello
         let mutable cipherSuite = -1
+        let mutable legacy: Tls12.Engine option = None
+        let mutable applicationProtocol = None
+        let mutable serverName = None
+
+        let begin12 suite groups =
+            let connected () =
+                state <- Connected
+                events.Add HandshakeComplete
+            let engine = Tls12.Engine(crypto, transcript, outBuf, connected, groups)
+            state <- Handshaking12
+            cipherSuite <- suite
+            legacy <- Some engine
+            engine
         let mutable hashProv: HashProvider option = None
         let mutable aeadProv: AeadProvider option = None
 
@@ -370,9 +393,10 @@ module Connection =
 
         let sendAlert (level: int) (desc: int) =
             let payload = AlertProtocol.serialize { Level = level; Description = desc }
-            match writeKeys with
-            | Some k -> outBuf.AddRange(protect k ContentType.alert payload)
-            | None -> outBuf.AddRange(encodePlaintext ContentType.alert payload)
+            match legacy, writeKeys with
+            | Some engine, _ -> outBuf.AddRange(engine.Encode(ContentType.alert, payload))
+            | _, Some k -> outBuf.AddRange(protect k ContentType.alert payload)
+            | _ -> outBuf.AddRange(encodePlaintext ContentType.alert payload)
 
         let handleAlert (payload: byte[]) =
             let a = AlertProtocol.parse payload
@@ -415,6 +439,8 @@ module Connection =
                   Ticket = t.Ticket
                   AgeAdd = t.AgeAdd
                   ObtainedAtUnixMs = nowMs ()
+                  ServerName = clientCfg().ServerName
+                  ApplicationProtocol = applicationProtocol
                   LifetimeSeconds = t.LifetimeSeconds
                   MaxEarlyDataSize = maxEarly }
 
@@ -433,6 +459,8 @@ module Connection =
                       CipherSuite = cipherSuite
                       AgeAdd = ageAdd
                       IssuedAtUnixMs = nowMs ()
+                      ServerName = serverName
+                      ApplicationProtocol = applicationProtocol
                       LifetimeSeconds = 7200u
                       MaxEarlyDataSize = serverCfg().MaxEarlyDataSize }
                 let ticketId = store.Issue(crypto.Random, stored)
@@ -458,6 +486,8 @@ module Connection =
                     |> List.tryPick (fun (i, st) ->
                         st |> Option.bind (fun s ->
                             if ticketAlive (nowMs ()) s.IssuedAtUnixMs s.LifetimeSeconds
+                               && Negotiation.is13 s.CipherSuite
+                               && s.ServerName = serverName && s.ApplicationProtocol = applicationProtocol
                                && List.contains s.CipherSuite ch.CipherSuites
                                && List.contains s.CipherSuite (serverCfg().CipherSuites)
                                && i < binders.Length then Some(i, s) else None))
@@ -510,6 +540,7 @@ module Connection =
                  pskAccepted <- false
                  negotiatedPsk <- None)
             setupNegotiated cs
+            sendCcsOnce ()
             deriveHandshakeKeys ecdhe
             state <- C_WaitEncryptedExtensions
 
@@ -583,6 +614,7 @@ module Connection =
             let h = hashProv.Value
             // Signature covers the transcript up to and including Certificate.
             let signed = certVerifyContent serverCvContext (transcript.Hash h)
+            checkSignature (clientCfg().SupportedSignatureSchemes) cv.Scheme
             let endEntity = List.head serverCertChain
             if not (crypto.VerifySignature endEntity cv.Scheme signed cv.Signature) then
                 fail Alert.decryptError
@@ -680,7 +712,9 @@ module Connection =
             sendCcsOnce ()
             deriveHandshakeKeys ecdhe
             // EncryptedExtensions (advertise early_data acceptance when relevant).
-            let eeExts = if earlyDataAccepted then [ earlyDataIndication () ] else []
+            let eeExts =
+                Negotiation.protocolExtension applicationProtocol
+                @ (if earlyDataAccepted then [ earlyDataIndication () ] else [])
             emitHandshakeEncrypted HandshakeType.encryptedExtensions (serializeEncryptedExtensions eeExts)
             // Certificate flight only for a full (non-PSK) handshake.
             if not pskAccepted then
@@ -740,18 +774,15 @@ module Connection =
             let cv = parseCertificateVerify body
             let h = hashProv.Value
             let signed = certVerifyContent clientCvContext (transcript.Hash h)
+            checkSignature (serverCfg().SupportedSignatureSchemes) cv.Scheme
             if not (crypto.VerifySignature (List.head clientCertChain) cv.Scheme signed cv.Signature) then
                 fail Alert.decryptError
             transcript.Add raw
             state <- S_WaitClientFinished
 
-        let serverHandleClientHello (body: byte[]) (raw: byte[]) (isSecond: bool) =
+        let serverHandleClientHello13 (ch: ClientHello) (raw: byte[]) (isSecond: bool) =
             let preceding = transcript.Bytes // PSK binder covers preceding msgs + truncated CH
             transcript.Add raw
-            let ch = parseClientHello body
-            (match tryFind ExtensionType.supportedVersions ch.Extensions with
-             | Some e when List.contains tls13 (parseSupportedVersionsClientHello e.Data) -> ()
-             | _ -> fail Alert.protocolVersion)
             earlyDataOffered <- (tryFind ExtensionType.earlyData ch.Extensions).IsSome
             // Resumption: validate any PSK offer (its binder) before suite choice.
             let pskOffer = tryAcceptPsk ch raw preceding
@@ -760,8 +791,15 @@ module Connection =
                 | Some(stored, _, _, _) -> stored.CipherSuite
                 | None ->
                     serverCfg().CipherSuites
-                    |> List.tryFind (fun c -> List.contains c ch.CipherSuites)
+                    |> List.tryFind (fun c -> Negotiation.is13 c && List.contains c ch.CipherSuites)
                     |> Option.defaultWith (fun () -> fail Alert.handshakeFailure)
+            if isSecond && cipherSuite <> cs then fail Alert.illegalParameter
+            if pskOffer.IsNone then
+                let offered =
+                    tryFind ExtensionType.signatureAlgorithms ch.Extensions
+                    |> Option.map (fun e -> parseSignatureAlgorithms e.Data)
+                    |> Option.defaultWith (fun () -> fail Alert.missingExtension)
+                checkSignature offered (serverCfg().SignatureScheme)
             let clientShares =
                 match tryFind ExtensionType.keyShare ch.Extensions with
                 | Some e -> parseKeyShareClientHello e.Data
@@ -804,6 +842,25 @@ module Connection =
                 sendCcsOnce ()
                 if earlyDataOffered then startEarlySkipping ()
                 state <- S_WaitClientHello2
+
+        let serverHandleClientHello body raw isSecond =
+            let cfg = serverCfg ()
+            let ch = parseClientHello body
+            let version = Negotiation.selectVersion cfg.CipherSuites ch
+            let name = tryFind ExtensionType.serverName ch.Extensions |> Option.map (fun e -> e.Data)
+            let protocol = Negotiation.selectProtocol protocols ch.Extensions
+            if isSecond && (version <> tls13 || name <> serverName || protocol <> applicationProtocol) then
+                fail Alert.illegalParameter
+            serverName <- name
+            applicationProtocol <- protocol
+            if version = tls13 then serverHandleClientHello13 ch raw isSecond
+            else
+                // Never relax a server's mutual authentication policy on 1.2.
+                if cfg.RequestClientCertificate then fail Alert.handshakeFailure
+                let sh = Negotiation.serverHello12 crypto cfg.CipherSuites cfg.SignatureScheme protocol ch
+                transcript.Add raw
+                let engine = begin12 sh.CipherSuite cfg.SupportedGroups
+                engine.Server(ch, sh, cfg.Certificate, cfg.SignatureScheme, cfg.Sign)
 
         let serverHandleClientFinished (body: byte[]) (raw: byte[]) =
             let h = hashProv.Value
@@ -855,18 +912,35 @@ module Connection =
 
         let handleHandshake (msgType: byte) (body: byte[]) (raw: byte[]) =
             match role, state with
+            | _, Handshaking12 -> legacy.Value.Handshake(msgType, body, raw)
+            | _, Connected when legacy.IsSome -> fail Alert.unexpectedMessage
             | _, Connected -> handlePostHandshake msgType body
             | Client, C_WaitServerHello when msgType = HandshakeType.serverHello ->
                 let sh = parseServerHello body
-                if isHelloRetryRequest sh then clientHandleHelloRetry sh raw
-                else clientHandleServerHello sh raw
+                let ch = clientHelloMsg.Value
+                match tryFind ExtensionType.supportedVersions sh.Extensions with
+                | Some e ->
+                    if e.Data.Length <> 2 || parseSelectedVersion e.Data <> tls13 || not (Negotiation.is13 sh.CipherSuite) then
+                        fail Alert.protocolVersion
+                    if sh.LegacySessionIdEcho <> ch.LegacySessionId || (clientHrrSeen && sh.CipherSuite <> cipherSuite) ||
+                       (tryFind ExtensionType.alpn sh.Extensions).IsSome || hsBuf.Count <> 0 then fail Alert.illegalParameter
+                    if isHelloRetryRequest sh then clientHandleHelloRetry sh raw
+                    else clientHandleServerHello sh raw
+                | None ->
+                    if clientHrrSeen || earlyDataOffered || isHelloRetryRequest sh then fail Alert.illegalParameter
+                    Negotiation.validateServerHello12 ch sh
+                    applicationProtocol <- Negotiation.selectedProtocol protocols sh.Extensions
+                    let engine = begin12 sh.CipherSuite []
+                    engine.Client(sh, raw, ch, clientCfg().VerifyCertificate)
             | Client, C_WaitEncryptedExtensions when msgType = HandshakeType.encryptedExtensions ->
                 transcript.Add raw
                 let exts = parseEncryptedExtensions body
+                applicationProtocol <- Negotiation.selectedProtocol protocols exts
                 match tryFind ExtensionType.earlyData exts with
                 | Some e ->
                     if e.Data.Length <> 0 || not earlyDataOffered || not pskAccepted
-                       || clientCfg().Resume.Value.CipherSuite <> cipherSuite then
+                       || clientCfg().Resume.Value.CipherSuite <> cipherSuite
+                       || clientCfg().Resume.Value.ApplicationProtocol <> applicationProtocol then
                         fail Alert.illegalParameter
                     earlyDataAccepted <- true
                     events.Add EarlyDataAccepted
@@ -933,8 +1007,11 @@ module Connection =
                 fail Alert.unexpectedMessage
 
         let dispatchRecord (rc: RawRecord) =
-            if rc.ContentType = ContentType.changeCipherSpec then
-                () // middlebox compatibility: ignore
+            if state = Closed then fail Alert.unexpectedMessage
+            elif legacy.IsSome then legacy.Value.Receive(rc, hsBuf.Count <> 0, routeInner)
+            elif rc.ContentType = ContentType.changeCipherSpec then
+                if rc.Fragment <> [|1uy|] || state = Connected || state = S_WaitClientHello || hsBuf.Count <> 0 then
+                    fail Alert.unexpectedMessage
             elif rc.ContentType = ContentType.applicationData then
                 match readKeys with
                 | None when state = S_WaitClientHello2 && earlySkipping -> discardEarlyRecord rc
@@ -962,11 +1039,26 @@ module Connection =
         // Public API
         // =================================================================
 
-        static member CreateClient(crypto: CryptoProvider, config: ClientConfig) =
-            TlsConnection(Client, crypto, None, Some config)
+        static member CreateClient(crypto: CryptoProvider, config: ClientConfig, ?applicationProtocols: string list) =
+            TlsConnection(Client, crypto, None, Some config, defaultArg applicationProtocols [])
 
-        static member CreateServer(crypto: CryptoProvider, config: ServerConfig) =
-            TlsConnection(Server, crypto, Some config, None)
+        static member CreateServer(crypto: CryptoProvider, config: ServerConfig, ?applicationProtocols: string list) =
+            TlsConnection(Server, crypto, Some config, None, defaultArg applicationProtocols [])
+
+        member _.Role = role
+        member _.NegotiatedApplicationProtocol = applicationProtocol
+        member _.NegotiatedVersion =
+            if legacy.IsSome then legacyVersionTls12
+            elif cipherSuite >= 0 then tls13
+            else 0
+
+        /// Consume the newest ticket, dropping superseded tickets from the same flight.
+        member _.TakeSession() =
+            if sessions.Count = 0 then None
+            else
+                let newest = sessions.[sessions.Count - 1]
+                sessions.Clear()
+                Some newest
 
         member _.State = state.ToString()
         member _.IsHandshakeComplete = state = Connected
@@ -982,16 +1074,25 @@ module Connection =
         /// Client only: build the initial ClientHello (+ compatibility CCS).
         member _.Start() : byte[] =
             if role <> Client then invalidOp "Start() is only valid for a client"
+            if clientHelloMsg.IsSome then invalidOp "ClientHello already sent"
             let cfg = clientCfg ()
+            let enable13 = List.exists Negotiation.is13 cfg.CipherSuites
+            let enable12 = List.exists Negotiation.is12 cfg.CipherSuites && cfg.EarlyData.IsNone
+            if not enable13 && not enable12 then invalidArg "config" "No supported TLS cipher suite"
             let resume =
                 cfg.Resume
-                |> Option.filter (fun s -> ticketAlive (nowMs ()) s.ObtainedAtUnixMs s.LifetimeSeconds)
+                |> Option.filter (fun s ->
+                    enable13 && Negotiation.is13 s.CipherSuite && s.ServerName = cfg.ServerName &&
+                    List.contains s.CipherSuite cfg.CipherSuites &&
+                    (s.ApplicationProtocol |> Option.forall (fun p -> List.contains p protocols)) &&
+                    ticketAlive (nowMs ()) s.ObtainedAtUnixMs s.LifetimeSeconds)
             match cfg.EarlyData, resume with
             | Some data, Some session when session.MaxEarlyDataSize > 0 && data.Length <= session.MaxEarlyDataSize -> ()
             | Some _, _ -> invalidArg "config" "Early data requires a valid ticket with sufficient early-data allowance"
             | None, _ -> ()
             let shareGroups =
                 match cfg.KeyShareGroups with
+                | _ when not enable13 -> []
                 | Some gs -> gs |> List.filter (fun g -> List.contains g cfg.SupportedGroups)
                 | None -> cfg.SupportedGroups
             let shares =
@@ -1001,23 +1102,26 @@ module Connection =
                     (g, priv, share))
             clientKeyShares <- shares
             let baseExts =
-                [ supportedVersionsClientHello [ tls13 ]
-                  supportedGroups cfg.SupportedGroups
-                  signatureAlgorithms cfg.SupportedSignatureSchemes
-                  keyShareClientHello (shares |> List.map (fun (g, _, s) -> { Group = g; KeyExchange = s })) ]
+                Negotiation.clientExtensions enable12 enable13
+                @ [ supportedGroups cfg.SupportedGroups
+                    signatureAlgorithms cfg.SupportedSignatureSchemes
+                    if enable13 then
+                        keyShareClientHello (shares |> List.map (fun (g, _, s) -> { Group = g; KeyExchange = s }))
+                    if not protocols.IsEmpty then Negotiation.alpn protocols ]
                 @ (match cfg.ServerName with
-                   | Some host -> [ serverName host ]
+                   | Some host -> [ Extensions.serverName host ]
                    | None -> [])
             let chBase =
                 { Random = crypto.Random 32
-                  LegacySessionId = crypto.Random 32 // non-empty for compat mode
-                  CipherSuites = cfg.CipherSuites
+                  LegacySessionId = if enable13 then crypto.Random 32 else [||]
+                  CipherSuites = cfg.CipherSuites |> List.filter (fun cs -> Negotiation.is13 cs || (enable12 && Negotiation.is12 cs))
                   Extensions = baseExts }
             match resume with
             | None ->
                 clientHelloMsg <- Some chBase
                 emitHandshakePlain HandshakeType.clientHello (serializeClientHello chBase)
-                sendCcsOnce ()
+                // A real TLS 1.2 peer must not see a compatibility CCS before key exchange.
+                if not enable12 then sendCcsOnce ()
             | Some session ->
                 // Resumption: offer a PSK (psk_key_exchange_modes precedes, and
                 // pre_shared_key must be the last extension).
@@ -1029,7 +1133,6 @@ module Connection =
                     { chBase with
                         Extensions =
                             baseExts
-                            @ [ pskKeyExchangeModes [ PskMode.pskDheKe ] ]
                             @ (if wantEarly then [ earlyDataIndication () ] else []) }
                 let obfAge = uint32 (nowMs () - session.ObtainedAtUnixMs) + session.AgeAdd
                 let chFinal, framed =
@@ -1037,7 +1140,7 @@ module Connection =
                 clientHelloMsg <- Some chFinal
                 transcript.Add framed
                 sendPlain ContentType.handshake framed
-                sendCcsOnce ()
+                if not enable12 then sendCcsOnce ()
                 // 0-RTT: derive early keys over Transcript-Hash(CH) and send data.
                 match cfg.EarlyData with
                 | Some data when wantEarly ->
@@ -1081,10 +1184,13 @@ module Connection =
         /// Encrypt application data into record(s) once Connected.
         member _.Send(data: byte[]) : byte[] =
             if state <> Connected then invalidOp "handshake not complete"
-            protectFragmented writeKeys.Value ContentType.applicationData data
+            match legacy with
+            | Some engine -> engine.Encode(ContentType.applicationData, data)
+            | None -> protectFragmented writeKeys.Value ContentType.applicationData data
 
         /// Initiate a key update; if `requestPeerUpdate`, the peer rotates too.
         member _.SendKeyUpdate(requestPeerUpdate: bool) : byte[] =
+            if legacy.IsSome then invalidOp "KeyUpdate requires TLS 1.3"
             if state <> Connected then invalidOp "handshake not complete"
             let raw = frameHandshake HandshakeType.keyUpdate (serializeKeyUpdate requestPeerUpdate)
             let out = protect writeKeys.Value ContentType.handshake raw
@@ -1095,8 +1201,9 @@ module Connection =
         member _.Close() : byte[] =
             let payload = AlertProtocol.serialize { Level = AlertLevel.warning; Description = Alert.closeNotify }
             let out =
-                match writeKeys with
-                | Some k -> protect k ContentType.alert payload
-                | None -> encodePlaintext ContentType.alert payload
+                match legacy, writeKeys with
+                | Some engine, _ -> engine.Encode(ContentType.alert, payload)
+                | _, Some k -> protect k ContentType.alert payload
+                | _ -> encodePlaintext ContentType.alert payload
             state <- Closed
             out

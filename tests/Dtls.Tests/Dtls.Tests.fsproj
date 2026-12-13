@@ -16,7 +16,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="../../fsssl.fsproj" />
+    <ProjectReference Include="../../src/Rbt.Tls.fsproj" />
     <!-- Test-only: BouncyCastle is the interop peer, never a library dependency. -->
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
   </ItemGroup>
