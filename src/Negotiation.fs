@@ -22,7 +22,7 @@ module internal Negotiation =
             for name: string in names do
                 if System.String.IsNullOrEmpty name || name.Length > 255 || Seq.exists (fun c -> int c > 255) name then
                     invalidArg "applicationProtocols" "ALPN identifiers must contain 1..255 octets"
-                list.WriteVectorBytes 1 (System.Text.Encoding.Latin1.GetBytes name))
+                list.WriteVectorBytes 1 (Bytes.latin1Bytes name))
         { ExtType = ExtensionType.alpn; Data = w.Bytes }
 
     let private protocols (ext: Extension) =
@@ -32,7 +32,7 @@ module internal Negotiation =
         [ while list.HasMore do
               let name = list.ReadVector 1
               if name.Length = 0 then fail Alert.decodeError
-              yield System.Text.Encoding.Latin1.GetString name ]
+              yield Bytes.latin1String name ]
 
     let selectProtocol preferences extensions =
         match tryFind ExtensionType.alpn extensions with

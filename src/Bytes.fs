@@ -56,6 +56,8 @@ module Bytes =
         member this.WriteVectorBytes (lenBytes: int) (bs: byte[]) =
             this.WriteVector lenBytes (fun w -> w.WriteBytes bs)
 
+    exception DecodeEndOfStream of message: string
+
     /// Bounds-checked big-endian reader over a slice of a byte array.
     type Reader(data: byte[], offset: int, length: int) =
         let mutable pos = offset
@@ -69,7 +71,7 @@ module Bytes =
 
         member private _.Ensure(n: int) =
             if pos + n > limit then
-                raise (System.IO.EndOfStreamException "TLS decode: unexpected end of data")
+                raise (DecodeEndOfStream "TLS decode: unexpected end of data")
 
         member this.ReadByte() =
             this.Ensure 1
@@ -130,7 +132,40 @@ module Bytes =
               yield r.ReadU16() ]
 
     let toHex (bs: byte[]) =
-        bs |> Array.map (fun b -> b.ToString("x2")) |> String.concat ""
+        let hex = "0123456789abcdef"
+        let chars = Array.zeroCreate<char> (bs.Length * 2)
+        for i = 0 to bs.Length - 1 do
+            let b = int bs.[i]
+            chars.[i * 2] <- hex.[b >>> 4]
+            chars.[i * 2 + 1] <- hex.[b &&& 0xF]
+        System.String(chars)
+
+    let asciiBytes (s: string) : byte[] =
+        let out = Array.zeroCreate<byte> s.Length
+        for i = 0 to s.Length - 1 do
+            let c = int s.[i]
+            out.[i] <- if c < 128 then byte c else 63uy
+        out
+
+    let asciiString (bs: byte[]) : string =
+        let chars = Array.zeroCreate<char> bs.Length
+        for i = 0 to bs.Length - 1 do
+            let b = int bs.[i]
+            chars.[i] <- if b < 128 then char b else '?'
+        System.String(chars)
+
+    let latin1Bytes (s: string) : byte[] =
+        let out = Array.zeroCreate<byte> s.Length
+        for i = 0 to s.Length - 1 do
+            let c = int s.[i]
+            out.[i] <- if c <= 255 then byte c else 63uy
+        out
+
+    let latin1String (bs: byte[]) : string =
+        let chars = Array.zeroCreate<char> bs.Length
+        for i = 0 to bs.Length - 1 do
+            chars.[i] <- char bs.[i]
+        System.String(chars)
 
     /// Constant-time comparison for MACs / verify_data.
     let constantTimeEquals (a: byte[]) (b: byte[]) =

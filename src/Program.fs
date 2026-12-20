@@ -224,7 +224,7 @@ let private runLoopback () =
 
     printfn "== Security regressions =="
     failures <- failures + WireRegression.run() + ProtocolRegression.run() + BoundaryRegression.run()
-    failures <- failures + NegotiationRegression.run()
+    failures <- failures + NegotiationRegression.run() + X509Regression.run()
 
     printfn "\nRESULT: %s (%d failure(s))" (if failures = 0 then "OK" else "FAILED") failures
     if failures = 0 then 0 else 1

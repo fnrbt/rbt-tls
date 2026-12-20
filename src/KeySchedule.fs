@@ -27,7 +27,7 @@ module KeySchedule =
 
     /// HKDF-Expand-Label(Secret, Label, Context, Length) (RFC 8446 §7.1).
     let hkdfExpandLabel (h: HashProvider) (secret: byte[]) (label: string) (context: byte[]) (length: int) =
-        let fullLabel = System.Text.Encoding.ASCII.GetBytes("tls13 " + label)
+        let fullLabel = Bytes.asciiBytes("tls13 " + label)
         let w = Writer()
         w.WriteU16 length
         w.WriteVectorBytes 1 fullLabel

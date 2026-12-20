@@ -4,7 +4,6 @@ namespace Fsssl
 module DefaultCrypto =
 #if RBT_CRYPTO
     open System
-    open System.Formats.Asn1
     open System.Security.Cryptography
     open System.Security.Cryptography.X509Certificates
     open Fsssl.Constants
@@ -44,29 +43,9 @@ module DefaultCrypto =
     let private p256 = exchangeNist 32 (Primitives.publicKey false) (Primitives.derive false) true
     let private p384 = exchangeNist 48 Primitives.publicKeyP384 Primitives.deriveP384 true
 
-    // TLS carries DER INTEGERs; the pack expects two unsigned fixed-width values.
-    let private decodeSignature (coordBytes: int) (signature: byte[]) =
-        let reader = AsnReader(ReadOnlyMemory signature, AsnEncodingRules.DER)
-        let pair = reader.ReadSequence()
-        reader.ThrowIfNotEmpty()
-        let raw = Array.zeroCreate<byte> (2 * coordBytes)
-        for endOffset in [ coordBytes; 2 * coordBytes ] do
-            let n = pair.ReadIntegerBytes().Span
-            if n[0] >= 128uy || n.Length > coordBytes + 1 || (n.Length = coordBytes + 1 && n[0] <> 0uy) then
-                raise (AsnContentException())
-            let width = min n.Length coordBytes
-            n.Slice(n.Length - width).CopyTo(raw.AsSpan(endOffset - width, width))
-        pair.ThrowIfNotEmpty()
-        raw
-
     // Encode fixed-width big-endian r || s as a DER SEQUENCE of two positive INTEGERs.
     let private encodeSignature (coordBytes: int) (raw: byte[]) =
-        let writer = AsnWriter(AsnEncodingRules.DER)
-        writer.PushSequence() |> ignore
-        writer.WriteIntegerUnsigned(ReadOnlySpan<byte>(raw, 0, coordBytes))
-        writer.WriteIntegerUnsigned(ReadOnlySpan<byte>(raw, coordBytes, coordBytes))
-        writer.PopSequence()
-        writer.Encode()
+        Der.encodeEcdsaSignature coordBytes raw
 
     let private leftPad (len: int) (src: byte[]) =
         if src.Length > len then raise (CryptographicException("Parameter exceeds expected width"))
@@ -74,35 +53,15 @@ module DefaultCrypto =
         Buffer.BlockCopy(src, 0, dst, len - src.Length, src.Length)
         dst
 
+    let private primitiveVerifier: X509.PrimitiveVerifier =
+        { Hash = Primitives.hash
+          VerifyP256 = Primitives.verifyP256
+          VerifyP384 = Primitives.verifyP384
+          VerifyP521 = Primitives.verifyP521
+          VerifyRsa = Primitives.verifyRsa }
+
     let private verify certDer scheme data signature =
-        try
-            use cert = X509CertificateLoader.LoadCertificate(certDer: byte[])
-            let verifyEc oid coordBytes alg verifyFn =
-                use key = cert.GetECDsaPublicKey()
-                if isNull key then false else
-                let p = key.ExportParameters false
-                p.Curve.Oid.Value = oid &&
-                    verifyFn (cert.GetPublicKey()) (Primitives.hash alg data) (decodeSignature coordBytes signature)
-            let rsa pss alg =
-                use key = cert.GetRSAPublicKey()
-                if isNull key then false else
-                let p = key.ExportParameters false
-                if p.Exponent.Length > 4 then false else
-                let e = Array.fold (fun acc b -> acc * 256L + int64 b) 0L p.Exponent
-                e <= int64 Int32.MaxValue && Primitives.verifyRsa pss alg p.Modulus (int e) (Primitives.hash alg data) signature
-            match scheme with
-            | SignatureScheme.ecdsa_secp256r1_sha256 -> verifyEc "1.2.840.10045.3.1.7" 32 3 Primitives.verifyP256
-            | SignatureScheme.ecdsa_secp384r1_sha384 -> verifyEc "1.3.132.0.34" 48 4 Primitives.verifyP384
-            | SignatureScheme.ecdsa_secp521r1_sha512 -> verifyEc "1.3.132.0.35" 66 5 Primitives.verifyP521
-            | SignatureScheme.rsa_pss_rsae_sha256 -> rsa true 3
-            | SignatureScheme.rsa_pss_rsae_sha384 -> rsa true 4
-            | SignatureScheme.rsa_pss_rsae_sha512 -> rsa true 5
-            | SignatureScheme.rsa_pkcs1_sha256 -> rsa false 3
-            | SignatureScheme.rsa_pkcs1_sha384 -> rsa false 4
-            | SignatureScheme.rsa_pkcs1_sha512 -> rsa false 5
-            | _ -> false
-        with
-        | :? AsnContentException | :? CryptographicException | :? ArgumentException -> false
+        X509.verifyTlsSignature primitiveVerifier certDer scheme data signature
 
     let provider: CryptoProvider =
         { Random = fun n -> RandomNumberGenerator.GetBytes n

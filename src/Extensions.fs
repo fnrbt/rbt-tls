@@ -22,10 +22,14 @@ module Extensions =
 
     let readExtensions (r: Reader) : Extension list =
         let body = r.ReadSubReader 2
-        let seen = System.Collections.Generic.HashSet<int>()
+        let seen = ResizeArray<int>()
         [ while body.HasMore do
               let t = body.ReadU16()
-              if not (seen.Add t) then AlertProtocol.fail Alert.illegalParameter
+              let mutable dup = false
+              for i = 0 to seen.Count - 1 do
+                  if seen.[i] = t then dup <- true
+              if dup then AlertProtocol.fail Alert.illegalParameter
+              seen.Add t
               let d = body.ReadVector 2
               yield { ExtType = t; Data = d } ]
 
@@ -127,7 +131,7 @@ module Extensions =
     // ---- server_name / SNI (RFC 6066) ------------------------------------
 
     let serverName (host: string) =
-        let nameBytes = System.Text.Encoding.ASCII.GetBytes host
+        let nameBytes = Bytes.asciiBytes host
         let w = Writer()
         // ServerNameList: u16 vector of { name_type(0) host_name<1..2^16-1> }
         w.WriteVector 2 (fun v ->
@@ -143,7 +147,7 @@ module Extensions =
             let nameType = inner.ReadU8()
             let name = inner.ReadVector 2
             if nameType = 0 then
-                result <- Some(System.Text.Encoding.ASCII.GetString name)
+                result <- Some(Bytes.asciiString name)
         result
 
     // ---- psk_key_exchange_modes (RFC 8446 §4.2.9) ------------------------

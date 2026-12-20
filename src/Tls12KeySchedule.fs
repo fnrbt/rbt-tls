@@ -7,7 +7,7 @@ module Tls12KeySchedule =
 
     open Fsssl.Crypto
 
-    let private ascii (s: string) = System.Text.Encoding.ASCII.GetBytes s
+    let private ascii (s: string) = Bytes.asciiBytes s
 
     /// P_hash(secret, seed) truncated to `length` bytes (RFC 5246 §5).
     let pHash (h: HashProvider) (secret: byte[]) (seed: byte[]) (length: int) =

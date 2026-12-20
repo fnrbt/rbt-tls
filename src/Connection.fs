@@ -61,6 +61,7 @@ module Connection =
         /// Recover the state for a presented identity, or None if unknown/invalid.
         abstract member TryGet: id: byte[] -> StoredTicket option
 
+#if !RBT
     /// Default single-node ticket store: random ids in a concurrent map.
     type InMemoryTicketStore() =
         let map = System.Collections.Concurrent.ConcurrentDictionary<string, StoredTicket>()
@@ -81,6 +82,7 @@ module Connection =
                     map.TryRemove key |> ignore
                     None
                 | _ -> None
+#endif
 
     /// 0-RTT strike register (RFC 8446 §8.2), keyed on the PSK binder (unique per
     /// ClientHello). The other deployment seam: a single node uses
@@ -93,6 +95,7 @@ module Connection =
         /// (replay). Must be atomic across the deployment.
         abstract member CheckAndAdd: binder: byte[] * nowMs: int64 -> bool
 
+#if !RBT
     /// Default single-node strike register: a concurrent map with lazy expiry.
     type InMemoryAntiReplayCache(windowMs: int64) =
         let seen = System.Collections.Concurrent.ConcurrentDictionary<string, int64>()
@@ -102,6 +105,7 @@ module Connection =
                 for kv in seen do
                     if kv.Value < nowMs then seen.TryRemove kv.Key |> ignore
                 seen.TryAdd(Bytes.toHex binder, nowMs + windowMs)
+#endif
 
     /// What a client keeps from a NewSessionTicket so it can resume later.
     type ResumableSession =
@@ -202,7 +206,7 @@ module Connection =
     let certVerifyContent (context: string) (transcriptHash: byte[]) =
         Array.concat
             [ Array.create 64 0x20uy
-              System.Text.Encoding.ASCII.GetBytes context
+              Bytes.asciiBytes context
               [| 0uy |]
               transcriptHash ]
 
@@ -295,7 +299,11 @@ module Connection =
             if size > earlySkipBudget then fail Alert.unexpectedMessage
             earlySkipBudget <- earlySkipBudget - size
 
+#if RBT
+        let nowMs () = 0L
+#else
         let nowMs () = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+#endif
 
         let clientCfg () = clientCfgOpt.Value
         let serverCfg () = serverCfgOpt.Value
@@ -1172,7 +1180,7 @@ module Connection =
                  sendAlert AlertLevel.fatal desc
                  state <- Closed
                  events.Add(LocalFatalAlert desc)
-             | :? System.IO.EndOfStreamException ->
+             | :? DecodeEndOfStream ->
                  outBuf.Clear()
                  sendAlert AlertLevel.fatal Alert.decodeError
                  state <- Closed

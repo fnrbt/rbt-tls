@@ -10,8 +10,10 @@
   <ItemGroup>
     <None Include="../README.md" Pack="true" PackagePath="/" />
     <Compile Include="Bytes.fs" />
+    <Compile Include="Der.fs" />
     <Compile Include="Constants.fs" />
     <Compile Include="Crypto.fs" />
+    <Compile Include="X509.fs" />
     <Compile Include="Alert.fs" />
     <Compile Include="Extensions.fs" />
     <Compile Include="Messages.fs" />
