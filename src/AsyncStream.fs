@@ -22,7 +22,7 @@ module AsyncStream =
         CipherSuite.TLS_CHACHA20_POLY1305_SHA256 :: tls12CipherSuites
 
     let private groups =
-        [ if BclCrypto.x25519Supported then NamedGroup.x25519
+        [ if DefaultCrypto.x25519Supported then NamedGroup.x25519
           NamedGroup.secp256r1
           NamedGroup.secp384r1 ]
 
@@ -270,7 +270,7 @@ module AsyncStream =
                     for element in path.ChainElements do
                         verifiedUntil <- min verifiedUntil (DateTimeOffset(element.Certificate.NotAfter).ToUnixTimeMilliseconds())
                 let config = makeConfig host onVerified (offered |> Option.map (fun entry -> entry.Session))
-                let conn = TlsConnection.CreateClient(BclCrypto.provider, config, applicationProtocols = applicationProtocols)
+                let conn = TlsConnection.CreateClient(DefaultCrypto.provider, config, applicationProtocols = applicationProtocols)
                 let remember session =
                     let deadline =
                         match offered with

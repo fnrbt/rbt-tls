@@ -26,7 +26,7 @@ let private clientSchemes =
       Constants.SignatureScheme.rsa_pss_rsae_sha384
       Constants.SignatureScheme.ecdsa_secp384r1_sha384 ]
 
-let private crypto = BclCrypto.provider
+let private crypto = DefaultCrypto.provider
 
 let private ecServerConfig suites der (key: ECDsa) =
     { Certificate = [ der ]
@@ -432,7 +432,7 @@ let main argv =
     | [| "probe-client"; port; anchor; "reconnect" |] -> probeClient (int port) anchor true
     | [| "probe-server"; certPem; keyPem |] -> probeServer certPem keyPem
     | [| "probe-groups" |] ->
-        printfn "%s" (if BclCrypto.x25519Supported then "X25519" else "P-256")
+        printfn "%s" (if DefaultCrypto.x25519Supported then "X25519" else "P-256")
         0
     | [| "client"; host; port |] -> runClient host (int port) None
     | [| "client"; host; port; certPem; keyPem |] -> runClient host (int port) (Some(loadEcCredential certPem keyPem))

@@ -259,23 +259,24 @@ module BclCrypto =
         | :? CryptographicException
         | :? ArgumentException -> false
 
+    let internal selectAead aes chacha cs =
+        match cs with
+        | CipherSuite.TLS_AES_128_GCM_SHA256
+        | CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        | CipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -> aes 16
+        | CipherSuite.TLS_AES_256_GCM_SHA384
+        | CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        | CipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 -> aes 32
+        | CipherSuite.TLS_CHACHA20_POLY1305_SHA256
+        | CipherSuite.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+        | CipherSuite.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 -> chacha ()
+        | _ -> failwithf "unsupported cipher suite 0x%04x" cs
+
     /// The assembled provider that the protocol consumes.
     let provider: CryptoProvider =
         { Random = fun n -> RandomNumberGenerator.GetBytes n
           Hash = hashProvider
-          Aead =
-            fun cs ->
-                match cs with
-                | CipherSuite.TLS_AES_128_GCM_SHA256
-                | CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-                | CipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -> aesGcm 16
-                | CipherSuite.TLS_AES_256_GCM_SHA384
-                | CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
-                | CipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 -> aesGcm 32
-                | CipherSuite.TLS_CHACHA20_POLY1305_SHA256
-                | CipherSuite.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-                | CipherSuite.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 -> chaCha20Poly1305 ()
-                | _ -> failwithf "unsupported cipher suite 0x%04x" cs
+          Aead = selectAead aesGcm chaCha20Poly1305
           Kex =
             fun g ->
                 match g with

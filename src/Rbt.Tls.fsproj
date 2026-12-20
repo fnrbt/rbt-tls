@@ -2,6 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <PackageId>Rbt.Tls</PackageId>
+    <DefineConstants Condition="'$(RbtCryptoProject)' != ''">$(DefineConstants);RBT_CRYPTO</DefineConstants>
     <Version>0.2.0</Version>
     <Description>TLS 1.2 and 1.3, authenticated asynchronous streams, and DTLS 1.2 for WebRTC.</Description>
     <PackageReadmeFile>README.md</PackageReadmeFile>
@@ -30,6 +31,8 @@
     <Compile Include="Dtls/Dtls12Protection.fs" />
     <Compile Include="Dtls/Dtls12.fs" />
     <Compile Include="BclCrypto.fs" />
+    <ProjectReference Include="$(RbtCryptoProject)" Condition="'$(RbtCryptoProject)' != ''" />
+    <Compile Include="DefaultCrypto.fs" />
     <Compile Include="Policy.fs" />
     <Compile Include="AsyncStream.fs" />
   </ItemGroup>
