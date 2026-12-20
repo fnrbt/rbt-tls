@@ -17,9 +17,10 @@ vs `openssl s_server`, our server vs `openssl s_client`).
 On Linux x64, build with `-p:RbtCryptoProject=/absolute/path/to/rbt-crypto/src/Rbt.Crypto/Rbt.Crypto.fsproj`
 to use the OS machine code in `DefaultCrypto.provider`, the asynchronous client
 and the interop driver. This builds and copies `librbtcrypto.so` next to the
-application. The host still supplies randomness, X.509 handling, P-384 and
-P-521. Native RSA verification accepts 2048–4096-bit keys. Without the property
-the provider is `BclCrypto.provider`.
+application. The host supplies only randomness and X.509 handling; hashing,
+AEAD, X25519, P-256, P-384, P-521 (including RFC 6979 signing), and RSA
+2048–4096-bit verify/CRT-sign run natively in `librbtcrypto.so`. Without the
+property the provider is `BclCrypto.provider`.
 
 ## Connecting
 
