@@ -14,7 +14,7 @@ actually runs — swap it for any primitive library.
 Interoperability is verified against **OpenSSL 3.5** in both roles (our client
 vs `openssl s_server`, our server vs `openssl s_client`).
 
-On Linux x64, build with `-p:RbtCryptoProject=/absolute/path/to/rbt-os/crypto/Rbt.Crypto.fsproj`
+On Linux x64, build with `-p:RbtCryptoProject=/absolute/path/to/rbt-crypto/src/Rbt.Crypto/Rbt.Crypto.fsproj`
 to use the OS machine code in `DefaultCrypto.provider`, the asynchronous client
 and the interop driver. This builds and copies `librbtcrypto.so` next to the
 application. The host still supplies randomness, X.509 handling, P-384 and
