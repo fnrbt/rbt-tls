@@ -59,7 +59,20 @@ module BclCrypto =
                         g.Decrypt(ros nonce, ros ct, ros tag, spn pt, ros aad)
                         Some pt
                     with :? CryptographicException ->
-                        None }
+                        None
+          CreateCipher =
+            fun key ->
+                let g = new AesGcm(key, 16)
+                { new IAeadCipher with
+                    member _.Seal(nonce, aad, plaintext, ciphertext, tag) =
+                        g.Encrypt(nonce, plaintext, ciphertext, tag, aad)
+                    member _.Open(nonce, aad, ciphertext, tag, plaintext) =
+                        try
+                            g.Decrypt(nonce, ciphertext, tag, plaintext, aad)
+                            true
+                        with :? CryptographicException ->
+                            false
+                    member _.Dispose() = g.Dispose() } }
 
     let private chaCha20Poly1305 () : AeadProvider =
         { KeyLength = 32
@@ -86,7 +99,20 @@ module BclCrypto =
                         c.Decrypt(ros nonce, ros ct, ros tag, spn pt, ros aad)
                         Some pt
                     with :? CryptographicException ->
-                        None }
+                        None
+          CreateCipher =
+            fun key ->
+                let c = new ChaCha20Poly1305(key)
+                { new IAeadCipher with
+                    member _.Seal(nonce, aad, plaintext, ciphertext, tag) =
+                        c.Encrypt(nonce, plaintext, ciphertext, tag, aad)
+                    member _.Open(nonce, aad, ciphertext, tag, plaintext) =
+                        try
+                            c.Decrypt(nonce, ciphertext, tag, plaintext, aad)
+                            true
+                        with :? CryptographicException ->
+                            false
+                    member _.Dispose() = c.Dispose() } }
 
     /// ECDHE over a NIST prime curve. The private key is round-tripped as
     /// PKCS#8; the public key_share is the uncompressed point 0x04 || X || Y,

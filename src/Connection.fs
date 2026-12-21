@@ -7,6 +7,10 @@ namespace Fsssl
 /// above; crypto primitives come from the injected CryptoProvider.
 module Connection =
 
+#if !RBT
+    open System
+    open System.Buffers
+#endif
     open System.Collections.Generic
     open Bytes
     open Constants
@@ -176,6 +180,21 @@ module Connection =
     type IoResult =
         { Send: byte[]
           Events: TlsEvent list }
+
+#if !RBT
+    /// Allocation-free result of processing records directly from/into spans
+    /// and IBufferWriter<byte>. `BytesConsumed` may be less than input length
+    /// if a trailing record is incomplete.
+    [<Struct>]
+    type ReceiveSpanResult =
+        { BytesConsumed: int
+          PlaintextWritten: int
+          HandshakeCompleted: bool
+          PeerClosed: bool
+          HasSessionTicket: bool
+          FatalAlert: int voption
+          LocalFatal: bool }
+#endif
 
     /// Internal handshake progress.
     type private HsState =
@@ -389,12 +408,14 @@ module Connection =
             let h = hashProv.Value
             let aead = aeadProv.Value
             let k, iv = trafficKeyIv h aead writeAppSecret
+            match writeKeys with Some old -> RecordProtection.dispose old | None -> ()
             writeKeys <- Some(create aead k iv)
 
         let installAppReadKeys () =
             let h = hashProv.Value
             let aead = aeadProv.Value
             let k, iv = trafficKeyIv h aead readAppSecret
+            match readKeys with Some old -> RecordProtection.dispose old | None -> ()
             readKeys <- Some(create aead k iv)
 
         // ---- alerts -----------------------------------------------------
@@ -891,6 +912,7 @@ module Connection =
             let aead = aeadProv.Value
             readAppSecret <- nextTrafficSecret h readAppSecret
             let k, iv = trafficKeyIv h aead readAppSecret
+            match readKeys with Some old -> RecordProtection.dispose old | None -> ()
             readKeys <- Some(create aead k iv)
 
         let updateWriteKeys () =
@@ -898,6 +920,7 @@ module Connection =
             let aead = aeadProv.Value
             writeAppSecret <- nextTrafficSecret h writeAppSecret
             let k, iv = trafficKeyIv h aead writeAppSecret
+            match writeKeys with Some old -> RecordProtection.dispose old | None -> ()
             writeKeys <- Some(create aead k iv)
 
         let handlePostHandshake (msgType: byte) (body: byte[]) =
@@ -1048,10 +1071,10 @@ module Connection =
         // =================================================================
 
         static member CreateClient(crypto: CryptoProvider, config: ClientConfig, ?applicationProtocols: string list) =
-            TlsConnection(Client, crypto, None, Some config, defaultArg applicationProtocols [])
+            new TlsConnection(Client, crypto, None, Some config, defaultArg applicationProtocols [])
 
         static member CreateServer(crypto: CryptoProvider, config: ServerConfig, ?applicationProtocols: string list) =
-            TlsConnection(Server, crypto, Some config, None, defaultArg applicationProtocols [])
+            new TlsConnection(Server, crypto, Some config, None, defaultArg applicationProtocols [])
 
         member _.Role = role
         member _.NegotiatedApplicationProtocol = applicationProtocol
@@ -1205,6 +1228,151 @@ module Connection =
             updateWriteKeys ()
             out
 
+#if !RBT
+        /// Zero-copy record processing directly from `input` into `plaintextOut`
+        /// (application data) and `sendOut` (handshake replies, KeyUpdate, alerts).
+        /// Leaves any incomplete trailing record unconsumed (`BytesConsumed < input.Length`).
+        member _.ReceiveInto(input: ReadOnlySpan<byte>, plaintextOut: IBufferWriter<byte>, sendOut: IBufferWriter<byte>) : ReceiveSpanResult =
+            events.Clear()
+            let mutable consumed = 0
+            let mutable plainWritten = 0
+            let mutable handshakeCompleted = false
+            let mutable peerClosed = false
+            let mutable hasTicket = false
+            let mutable fatalAlert = ValueNone
+            let mutable localFatal = false
+
+            let flushOutBuf () =
+                if outBuf.Count > 0 then
+                    let n = outBuf.Count
+                    let dst = sendOut.GetSpan(n)
+                    for i in 0 .. n - 1 do
+                        dst.[i] <- outBuf.[i]
+                    sendOut.Advance(n)
+                    outBuf.Clear()
+
+            let drainEvents () =
+                for i in 0 .. events.Count - 1 do
+                    match events.[i] with
+                    | HandshakeComplete -> handshakeCompleted <- true
+                    | ApplicationData bytes when bytes.Length > 0 ->
+                        let dst = plaintextOut.GetSpan(bytes.Length)
+                        ReadOnlySpan<byte>(bytes).CopyTo(dst)
+                        plaintextOut.Advance(bytes.Length)
+                        plainWritten <- plainWritten + bytes.Length
+                    | PeerClosed -> peerClosed <- true
+                    | SessionTicket _ -> hasTicket <- true
+                    | LocalFatalAlert code ->
+                        fatalAlert <- ValueSome code
+                        localFatal <- true
+                    | PeerAlert(level, code) when level = AlertLevel.fatal || code <> Alert.userCanceled ->
+                        fatalAlert <- ValueSome code
+                        localFatal <- false
+                    | _ -> ()
+                events.Clear()
+
+            try
+                let mutable go = true
+                while go && state <> Closed do
+                    let rem = input.Slice(consumed)
+                    match Record.tryPeekHeader rem with
+                    | ValueNone -> go <- false
+                    | ValueSome(struct (contentType, legacyVersion, fragLen)) ->
+                        let total = 5 + fragLen
+                        let header = rem.Slice(0, 5)
+                        let fragment = rem.Slice(5, fragLen)
+                        if state = Connected && contentType = ContentType.applicationData then
+                            match legacy, readKeys with
+                            | Some engine, _ ->
+                                match engine.ReceiveSpan(contentType, legacyVersion, fragment, hsBuf.Count <> 0, plaintextOut) with
+                                | ValueSome written -> plainWritten <- plainWritten + written
+                                | ValueNone ->
+                                    let rc =
+                                        { ContentType = contentType
+                                          LegacyVersion = legacyVersion
+                                          Header = header.ToArray()
+                                          Fragment = fragment.ToArray() }
+                                    dispatchRecord rc
+                            | None, Some k ->
+                                let maxPlain = max 1 (fragLen - k.Aead.TagLength)
+                                let dst = plaintextOut.GetSpan(maxPlain)
+                                match RecordProtection.unprotectInto k header fragment dst with
+                                | ValueSome(struct (innerType, innerLen)) ->
+                                    if innerType = ContentType.applicationData then
+                                        if innerLen > 0 then
+                                            plaintextOut.Advance(innerLen)
+                                            plainWritten <- plainWritten + innerLen
+                                    elif innerLen > 0 then
+                                        let ctrl = dst.Slice(0, innerLen).ToArray()
+                                        routeInner innerType ctrl
+                                    else
+                                        routeInner innerType [||]
+                                | ValueNone -> fail Alert.badRecordMac
+                            | None, None -> fail Alert.unexpectedMessage
+                        else
+                            let rc =
+                                { ContentType = contentType
+                                  LegacyVersion = legacyVersion
+                                  Header = header.ToArray()
+                                  Fragment = fragment.ToArray() }
+                            dispatchRecord rc
+                        consumed <- consumed + total
+                        if outBuf.Count > 0 then flushOutBuf ()
+                        if events.Count > 0 then drainEvents ()
+                        if fatalAlert.IsSome then go <- false
+            with
+            | FatalAlert desc ->
+                outBuf.Clear()
+                sendAlert AlertLevel.fatal desc
+                state <- Closed
+                flushOutBuf ()
+                fatalAlert <- ValueSome desc
+                localFatal <- true
+            | :? System.IO.EndOfStreamException ->
+                outBuf.Clear()
+                sendAlert AlertLevel.fatal Alert.decodeError
+                state <- Closed
+                flushOutBuf ()
+                fatalAlert <- ValueSome Alert.decodeError
+                localFatal <- true
+
+            flushOutBuf ()
+            drainEvents ()
+            { BytesConsumed = consumed
+              PlaintextWritten = plainWritten
+              HandshakeCompleted = handshakeCompleted
+              PeerClosed = peerClosed
+              HasSessionTicket = hasTicket
+              FatalAlert = fatalAlert
+              LocalFatal = localFatal }
+
+        /// Encrypt application data directly into `ciphertextOut` once Connected.
+        member _.SendInto(data: ReadOnlySpan<byte>, ciphertextOut: IBufferWriter<byte>) =
+            if state <> Connected then invalidOp "handshake not complete"
+            match legacy with
+            | Some engine -> engine.EncodeInto(ContentType.applicationData, data, ciphertextOut)
+            | None -> protectInto writeKeys.Value ContentType.applicationData data ciphertextOut
+
+        /// Emit a close_notify alert directly into `ciphertextOut` and mark Closed.
+        member _.CloseInto(ciphertextOut: IBufferWriter<byte>) =
+            let payload = AlertProtocol.serialize { Level = AlertLevel.warning; Description = Alert.closeNotify }
+            match legacy, writeKeys with
+            | Some engine, _ ->
+                if state = Connected then
+                    engine.EncodeInto(ContentType.alert, ReadOnlySpan<byte>(payload), ciphertextOut)
+                else
+                    let bytes = engine.Encode(ContentType.alert, payload)
+                    let dst = ciphertextOut.GetSpan(bytes.Length)
+                    ReadOnlySpan<byte>(bytes).CopyTo(dst)
+                    ciphertextOut.Advance(bytes.Length)
+            | _, Some k -> protectInto k ContentType.alert (ReadOnlySpan<byte>(payload)) ciphertextOut
+            | _ ->
+                let bytes = encodePlaintext ContentType.alert payload
+                let dst = ciphertextOut.GetSpan(bytes.Length)
+                ReadOnlySpan<byte>(bytes).CopyTo(dst)
+                ciphertextOut.Advance(bytes.Length)
+            state <- Closed
+
         /// Emit a close_notify alert and mark the connection closed.
         member _.Close() : byte[] =
             let payload = AlertProtocol.serialize { Level = AlertLevel.warning; Description = Alert.closeNotify }
@@ -1215,3 +1383,23 @@ module Connection =
                 | _ -> encodePlaintext ContentType.alert payload
             state <- Closed
             out
+
+        interface IDisposable with
+            member _.Dispose() =
+                match writeKeys with Some k -> RecordProtection.dispose k | None -> ()
+                match readKeys with Some k -> RecordProtection.dispose k | None -> ()
+                match earlyKeys with Some k -> RecordProtection.dispose k | None -> ()
+                match handshakeReadKeys with Some k -> RecordProtection.dispose k | None -> ()
+                match legacy with Some engine -> engine.Dispose() | None -> ()
+#else
+        /// Emit a close_notify alert and mark the connection closed.
+        member _.Close() : byte[] =
+            let payload = AlertProtocol.serialize { Level = AlertLevel.warning; Description = Alert.closeNotify }
+            let out =
+                match legacy, writeKeys with
+                | Some engine, _ -> engine.Encode(ContentType.alert, payload)
+                | _, Some k -> protect k ContentType.alert payload
+                | _ -> encodePlaintext ContentType.alert payload
+            state <- Closed
+            out
+#endif

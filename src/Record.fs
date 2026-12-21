@@ -5,6 +5,9 @@ namespace Fsssl
 /// protection of records lives in RecordProtection; this module is only framing.
 module Record =
 
+#if !RBT
+    open System
+#endif
     open System.Collections.Generic
     open Bytes
     open Constants
@@ -12,6 +15,28 @@ module Record =
     /// Largest TLSPlaintext.fragment / TLSInnerPlaintext content per record.
     [<Literal>]
     let maxFragment = 16384 // 2^14
+
+#if !RBT
+    /// Zero-copy check for a complete record at the start of `data`.
+    /// Returns ValueSome (contentType, legacyVersion, fragmentLength) if the
+    /// entire 5 + fragmentLength bytes are present; ValueNone if more data is
+    /// needed. Raises FatalAlert recordOverflow on oversized length fields.
+    let inline tryPeekHeader (data: ReadOnlySpan<byte>) : ValueOption<struct (byte * int * int)> =
+        if data.Length < 5 then
+            ValueNone
+        else
+            let contentType = data.[0]
+            let length = (int data.[3] <<< 8) ||| int data.[4]
+            let maximum =
+                if contentType = ContentType.applicationData then maxFragment + 256
+                else maxFragment
+            if length > maximum then AlertProtocol.fail Alert.recordOverflow
+            if data.Length < 5 + length then
+                ValueNone
+            else
+                let legacyVersion = (int data.[1] <<< 8) ||| int data.[2]
+                ValueSome(struct (contentType, legacyVersion, length))
+#endif
 
     /// A decoded record header + its fragment bytes (still possibly encrypted).
     type RawRecord =

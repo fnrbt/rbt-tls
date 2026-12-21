@@ -4,6 +4,10 @@ namespace Fsssl
 /// record framing on input, handshake reassembly, alerts and application events.
 module internal Tls12 =
 
+#if !RBT
+    open System
+    open System.Buffers
+#endif
     open Constants
     open Constants.CipherSuite
     open Crypto
@@ -39,7 +43,12 @@ module internal Tls12 =
     // the AAD is local even when the peer chooses its own explicit GCM nonce.
     type private Cipher(aead: AeadProvider, key: byte[], iv: byte[]) =
         let explicitLength = aead.NonceLength - iv.Length
-        let overhead = explicitLength + aead.TagLength
+        let tagLength = aead.TagLength
+        let overhead = explicitLength + tagLength
+#if !RBT
+        let cipher = aead.CreateCipher key
+        let mutable disposed = false
+#endif
         let mutable sequence = 0UL
         let aad = Array.zeroCreate<byte> 13
         let nonce = Array.zeroCreate<byte> aead.NonceLength
@@ -60,6 +69,17 @@ module internal Tls12 =
                 // RFC 7905: ChaCha uses the full write IV XOR padded sequence.
                 for i in 0..7 do
                     nonce.[4 + i] <- iv.[4 + i] ^^^ aad.[i]
+
+        member _.Dispose() =
+#if !RBT
+            if not disposed then
+                disposed <- true
+                cipher.Dispose()
+#else
+            ()
+#endif
+
+        member _.MaxPlaintextLength(fragmentLength: int) = fragmentLength - overhead
 
         member _.Encode(kind, payload: byte[]) =
             let count = 1 + (max 0 (payload.Length - 1)) / Record.maxFragment
@@ -83,6 +103,35 @@ module internal Tls12 =
                 dst <- dst + 5 + size
             records
 
+#if !RBT
+        member _.EncodeInto(kind: byte, payload: ReadOnlySpan<byte>, dest: IBufferWriter<byte>) =
+            let mutable off = 0
+            let mutable wroteEmpty = false
+            while off < payload.Length || (payload.IsEmpty && not wroteEmpty) do
+                wroteEmpty <- true
+                let n = min Record.maxFragment (payload.Length - off)
+                let size = n + overhead
+                let total = 5 + size
+                let outSpan = dest.GetSpan(total)
+                prepare kind n
+                if explicitLength <> 0 then
+                    Array.blit aad 0 nonce iv.Length explicitLength
+                    ReadOnlySpan<byte>(aad, 0, explicitLength).CopyTo(outSpan.Slice(5, explicitLength))
+                outSpan.[0] <- aad.[8]
+                outSpan.[1] <- aad.[9]
+                outSpan.[2] <- aad.[10]
+                outSpan.[3] <- byte (size >>> 8)
+                outSpan.[4] <- byte size
+                cipher.Seal(
+                    ReadOnlySpan<byte>(nonce),
+                    ReadOnlySpan<byte>(aad),
+                    payload.Slice(off, n),
+                    outSpan.Slice(5 + explicitLength, n),
+                    outSpan.Slice(5 + explicitLength + n, tagLength))
+                dest.Advance(total)
+                off <- off + n
+#endif
+
         member _.Decode(kind, fragment: byte[]) =
             let length = fragment.Length - overhead
             if length < 0 then fail Alert.badRecordMac
@@ -96,6 +145,21 @@ module internal Tls12 =
             match aead.Open key nonce aad ciphertext with
             | Some plaintext -> plaintext
             | None -> fail Alert.badRecordMac
+
+#if !RBT
+        member _.DecodeInto(kind: byte, fragment: ReadOnlySpan<byte>, dest: Span<byte>) : int =
+            let length = fragment.Length - overhead
+            if length < 0 then fail Alert.badRecordMac
+            if length > Record.maxFragment then fail Alert.recordOverflow
+            prepare kind length
+            if explicitLength <> 0 then
+                fragment.Slice(0, explicitLength).CopyTo(Span<byte>(nonce, iv.Length, explicitLength))
+            let ct = fragment.Slice(explicitLength, length)
+            let tag = fragment.Slice(explicitLength + length, tagLength)
+            if not (cipher.Open(ReadOnlySpan<byte>(nonce), ReadOnlySpan<byte>(aad), ct, tag, dest.Slice(0, length))) then
+                fail Alert.badRecordMac
+            length
+#endif
 
     type private Parameters =
         { Suite: int
@@ -292,3 +356,42 @@ module internal Tls12 =
                 | Established _ -> ()
                 | _ -> fail Alert.unexpectedMessage
             encode kind payload
+
+#if !RBT
+        member _.EncodeInto(kind: byte, payload: ReadOnlySpan<byte>, dest: IBufferWriter<byte>) =
+            if kind = ContentType.applicationData then
+                match phase with
+                | Established _ -> ()
+                | _ -> fail Alert.unexpectedMessage
+            match writer with
+            | Some cipher -> cipher.EncodeInto(kind, payload, dest)
+            | None -> fail Alert.unexpectedMessage
+
+        /// Zero-copy fast path for Established TLS 1.2 records: decrypts
+        /// ApplicationData directly into `plaintextOut` and returns bytes written.
+        /// For alerts or non-Established states, delegates to `routeNonApp`.
+        member _.ReceiveSpan(contentType: byte, legacyVersion: int, fragment: ReadOnlySpan<byte>, pendingHandshake: bool, plaintextOut: IBufferWriter<byte>) : ValueOption<int> =
+            if legacyVersion <> legacyVersionTls12 then fail Alert.protocolVersion
+            match phase with
+            | Established reader when contentType = ContentType.applicationData && not pendingHandshake ->
+                let maxPlain = reader.MaxPlaintextLength fragment.Length
+                if maxPlain < 0 then fail Alert.badRecordMac
+                let dest = plaintextOut.GetSpan(max 1 maxPlain)
+                let written = reader.DecodeInto(contentType, fragment, dest)
+                if written > 0 then plaintextOut.Advance(written)
+                ValueSome written
+            | _ -> ValueNone
+#endif
+
+        member _.Dispose() =
+            let disposePending p =
+                p.Read.Dispose()
+                p.Write.Dispose()
+            match phase with
+            | WaitChangeCipherSpec p -> disposePending p
+            | WaitFinished p -> disposePending p
+            | Established reader -> reader.Dispose()
+            | _ -> ()
+            match writer with
+            | Some w -> w.Dispose()
+            | None -> ()

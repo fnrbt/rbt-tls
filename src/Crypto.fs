@@ -9,7 +9,20 @@ namespace Fsssl
 /// implements a cipher — these are pure plug points.
 module Crypto =
 
+#if !RBT
+    open System
+#endif
     open Constants
+
+#if !RBT
+    /// Reusable keyed AEAD cipher instance for zero-allocation, span-native
+    /// record sealing and opening. Owned by a single direction's RecordKeys
+    /// and disposed on key rotation or connection close.
+    type IAeadCipher =
+        inherit IDisposable
+        abstract Seal: nonce: ReadOnlySpan<byte> * aad: ReadOnlySpan<byte> * plaintext: ReadOnlySpan<byte> * ciphertext: Span<byte> * tag: Span<byte> -> unit
+        abstract Open: nonce: ReadOnlySpan<byte> * aad: ReadOnlySpan<byte> * ciphertext: ReadOnlySpan<byte> * tag: ReadOnlySpan<byte> * plaintext: Span<byte> -> bool
+#endif
 
     /// A hash function together with its HMAC. Both SHA-256 and SHA-384 are
     /// expressed through one shape; `OutputLength` is the digest size in bytes.
@@ -29,7 +42,12 @@ module Crypto =
           /// Seal key nonce aad plaintext -> ciphertext||tag
           Seal: byte[] -> byte[] -> byte[] -> byte[] -> byte[]
           /// Open key nonce aad ciphertext||tag -> plaintext option
-          Open: byte[] -> byte[] -> byte[] -> byte[] -> byte[] option }
+          Open: byte[] -> byte[] -> byte[] -> byte[] -> byte[] option
+#if !RBT
+          /// Create a persistent, span-native keyed cipher for zero-alloc I/O.
+          CreateCipher: byte[] -> IAeadCipher
+#endif
+        }
 
     /// (EC)DHE key agreement for one named group. `GenerateKeyPair` returns an
     /// opaque private key and the public key_share bytes as they go on the wire;

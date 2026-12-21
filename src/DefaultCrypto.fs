@@ -20,7 +20,29 @@ module DefaultCrypto =
 
     let private aead chacha size =
         { KeyLength = size; NonceLength = 12; TagLength = 16
-          Seal = Primitives.seal chacha; Open = Primitives.openRecord chacha }
+          Seal = Primitives.seal chacha; Open = Primitives.openRecord chacha
+#if !RBT
+          CreateCipher =
+            fun key ->
+                { new IAeadCipher with
+                    member _.Seal(nonce, aad, plaintext, ciphertext, tag) =
+                        let out = Primitives.seal chacha key (nonce.ToArray()) (aad.ToArray()) (plaintext.ToArray())
+                        let ptLen = plaintext.Length
+                        ReadOnlySpan<byte>(out, 0, ptLen).CopyTo(ciphertext)
+                        ReadOnlySpan<byte>(out, ptLen, 16).CopyTo(tag)
+                    member _.Open(nonce, aad, ciphertext, tag, plaintext) =
+                        let ctLen = ciphertext.Length
+                        let combined = Array.zeroCreate<byte> (ctLen + tag.Length)
+                        ciphertext.CopyTo(Span<byte>(combined, 0, ctLen))
+                        tag.CopyTo(Span<byte>(combined, ctLen, tag.Length))
+                        match Primitives.openRecord chacha key (nonce.ToArray()) (aad.ToArray()) combined with
+                        | Some pt ->
+                            ReadOnlySpan<byte>(pt).CopyTo(plaintext)
+                            true
+                        | None -> false
+                    member _.Dispose() = () }
+#endif
+        }
     let private aes128 = aead false 16
     let private aes256 = aead false 32
     let private chacha = aead true 32
