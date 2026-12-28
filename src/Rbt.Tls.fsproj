@@ -3,7 +3,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <PackageId>Rbt.Tls</PackageId>
     <DefineConstants Condition="'$(RbtCryptoProject)' != ''">$(DefineConstants);RBT_CRYPTO</DefineConstants>
-    <Version>0.4.0</Version>
+    <Version>0.4.1</Version>
     <Description>TLS 1.2 and 1.3, authenticated asynchronous streams, and DTLS 1.2 for WebRTC.</Description>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>

@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <!-- The version RedBat pins; a newer one here would be a forced upgrade there. -->
+    <FSharpCoreImplicitPackageVersion>10.1.403</FSharpCoreImplicitPackageVersion>
+    <DisableImplicitLibraryPacksFolder>true</DisableImplicitLibraryPacksFolder>
+  </PropertyGroup>
+</Project>
