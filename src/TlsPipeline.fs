@@ -453,3 +453,46 @@ module TlsPipeline =
                 transport.DisposeWithoutSocket()
                 return raise ex
         }
+
+    /// TLS 1.3 and 1.2 server, choosing its identity by requested host name on
+    /// every connection, so a renewed certificate applies to the next one.
+    ///
+    /// `selectCredential` gets the host name in lower case, or None when the
+    /// client sent none; None refuses the connection. No client certificates,
+    /// session tickets or early data: use TlsConnection.CreateServer for those.
+    type TlsServerContext(applicationProtocols: string list, selectCredential: string option -> Credential option) =
+        let config: ServerConfig =
+            { Certificate = []
+              SignatureScheme = 0
+              Sign = fun _ -> invalidOp "No server credential was selected"
+              CipherSuites = defaultSuites
+              SupportedGroups = defaultGroups
+              SupportedSignatureSchemes = defaultSchemes
+              RequestClientCertificate = false
+              VerifyClientCertificate = Policy.rejectAll
+              Tickets = None
+              MaxEarlyDataSize = 0
+              AntiReplay = None }
+
+        let select (host: string option) =
+            selectCredential (host |> Option.map (fun name -> name.ToLowerInvariant()))
+
+        /// One identity for every host name.
+        new(applicationProtocols: string list, credential: Credential) =
+            TlsServerContext(applicationProtocols, fun (_: string option) -> Some credential)
+
+        member _.ApplicationProtocols = applicationProtocols
+
+        member private _.CreateConnection() =
+            TlsConnection.CreateServer(BclCrypto.provider, config, select, applicationProtocols = applicationProtocols)
+
+        /// Authenticate an accepted Socket. `preReadBytes` is TLS data already
+        /// read from it; after STARTTLS it must be empty, since anything read
+        /// with the command was sent in the clear. On failure the caller still
+        /// owns `socket`.
+        member this.AcceptAsync(socket: Socket, preReadBytes: ReadOnlyMemory<byte>, ct: CancellationToken) : Task<TlsTransport> =
+            authenticateSocketAsync (this.CreateConnection()) socket preReadBytes ct
+
+        /// Authenticate over any duplex Stream. On failure the caller still owns it.
+        member this.AcceptAsync(stream: Stream, ct: CancellationToken) : Task<Stream> =
+            AsyncStream.authenticate (this.CreateConnection()) stream ct

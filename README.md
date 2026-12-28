@@ -40,6 +40,25 @@ downloads or revocation checks. It offers only the protocols supplied for ALPN.
 TLS 1.3 tickets are single-use, scoped to host and port and bounded by certificate
 expiry, ticket lifetime and 24 hours since full authentication. No automatic 0-RTT.
 
+## Accepting
+
+A server chooses its certificate by the requested host name on every connection,
+so a renewed certificate applies to the next one:
+
+```fsharp
+let identity = ServerCredential.ofCertificate certificate intermediates
+let context = TlsPipeline.TlsServerContext([ "imap" ], fun host -> Some identity)
+let accept (socket: Socket) cancellationToken =
+    context.AcceptAsync(socket, ReadOnlyMemory.Empty, cancellationToken)
+```
+
+`host` is `None` when the client sent no name; returning `None` refuses with
+`unrecognized_name`. The chain is sent as given: nothing is downloaded to complete
+it. After STARTTLS, discard nothing silently: if bytes followed the command,
+close the connection.
+
+## Explicit policy
+
 For explicit policy or a server, pass `applicationProtocols` to
 `Connection.TlsConnection.CreateClient` or `CreateServer` and use
 `AsyncStream.authenticate connection stream cancellationToken`. Inspect
@@ -55,6 +74,7 @@ There is no retry with weaker settings after a failed handshake.
 ```bash
 dotnet run -c Release            # loopback, resumption, 0-RTT, and security regressions
 bash interop/negotiation.sh      # TLS 1.2/1.3, ALPN, AEAD suites, resumption
+bash interop/sni.sh              # certificate selection by host name
 bash interop/stageA.sh           # 1-RTT handshake vs OpenSSL, both roles
 bash interop/stageB.sh           # mutual TLS (client certs) vs OpenSSL, both roles
 bash interop/stageCD.sh          # PSK resumption + 0-RTT vs OpenSSL, both roles

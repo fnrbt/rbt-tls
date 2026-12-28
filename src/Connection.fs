@@ -234,7 +234,7 @@ module Connection =
            scheme = SignatureScheme.rsa_pkcs1_sha384 || scheme = SignatureScheme.rsa_pkcs1_sha512 then
             fail Alert.illegalParameter
 
-    type TlsConnection private (role: Role, crypto: CryptoProvider, serverCfgOpt: ServerConfig option, clientCfgOpt: ClientConfig option, protocols: string list) =
+    type TlsConnection private (role: Role, crypto: CryptoProvider, serverCfgOpt: ServerConfig option, clientCfgOpt: ClientConfig option, protocols: string list, selectCredential: (string option -> Credential option) option) =
 
         // --- transport buffers ---
         let records = RecordReader()
@@ -326,6 +326,12 @@ module Connection =
 
         let clientCfg () = clientCfgOpt.Value
         let serverCfg () = serverCfgOpt.Value
+
+        // server: the identity for this connection. Fixed at the first
+        // ClientHello, so a renewal cannot change it across a HelloRetryRequest.
+        let mutable serverCredential =
+            serverCfgOpt
+            |> Option.map (fun c -> { Chain = c.Certificate; SignatureScheme = c.SignatureScheme; Sign = c.Sign })
 
         // ---- low-level send helpers -------------------------------------
 
@@ -753,12 +759,13 @@ module Connection =
                         (serializeCertificateRequest
                             { RequestContext = [||]
                               Extensions = [ signatureAlgorithms (serverCfg().SupportedSignatureSchemes) ] })
-                let entries = serverCfg().Certificate |> List.map (fun der -> { CertData = der; Extensions = [] })
+                let credential = serverCredential.Value
+                let entries = credential.Chain |> List.map (fun der -> { CertData = der; Extensions = [] })
                 emitHandshakeEncrypted
                     HandshakeType.certificate
                     (serializeCertificate { RequestContext = [||]; Entries = entries })
                 let signed = certVerifyContent serverCvContext (transcript.Hash h)
-                let cv = { Scheme = serverCfg().SignatureScheme; Signature = serverCfg().Sign signed }
+                let cv = { Scheme = credential.SignatureScheme; Signature = credential.Sign signed }
                 emitHandshakeEncrypted HandshakeType.certificateVerify (serializeCertificateVerify cv)
             // server Finished
             let sfData = finishedVerifyData h serverHsSecret (transcript.Hash h)
@@ -828,7 +835,7 @@ module Connection =
                     tryFind ExtensionType.signatureAlgorithms ch.Extensions
                     |> Option.map (fun e -> parseSignatureAlgorithms e.Data)
                     |> Option.defaultWith (fun () -> fail Alert.missingExtension)
-                checkSignature offered (serverCfg().SignatureScheme)
+                checkSignature offered serverCredential.Value.SignatureScheme
             let clientShares =
                 match tryFind ExtensionType.keyShare ch.Extensions with
                 | Some e -> parseKeyShareClientHello e.Data
@@ -882,14 +889,23 @@ module Connection =
                 fail Alert.illegalParameter
             serverName <- name
             applicationProtocol <- protocol
+            // Before resumption: a ticket for a host no longer served is refused.
+            if not isSecond then
+                match selectCredential with
+                | None -> ()
+                | Some select ->
+                    match select (name |> Option.bind parseServerName) with
+                    | Some credential when not credential.Chain.IsEmpty -> serverCredential <- Some credential
+                    | _ -> fail Alert.unrecognizedName
             if version = tls13 then serverHandleClientHello13 ch raw isSecond
             else
                 // Never relax a server's mutual authentication policy on 1.2.
                 if cfg.RequestClientCertificate then fail Alert.handshakeFailure
-                let sh = Negotiation.serverHello12 crypto cfg.CipherSuites cfg.SignatureScheme protocol ch
+                let credential = serverCredential.Value
+                let sh = Negotiation.serverHello12 crypto cfg.CipherSuites credential.SignatureScheme protocol ch
                 transcript.Add raw
                 let engine = begin12 sh.CipherSuite cfg.SupportedGroups
-                engine.Server(ch, sh, cfg.Certificate, cfg.SignatureScheme, cfg.Sign)
+                engine.Server(ch, sh, credential.Chain, credential.SignatureScheme, credential.Sign)
 
         let serverHandleClientFinished (body: byte[]) (raw: byte[]) =
             let h = hashProv.Value
@@ -1071,10 +1087,17 @@ module Connection =
         // =================================================================
 
         static member CreateClient(crypto: CryptoProvider, config: ClientConfig, ?applicationProtocols: string list) =
-            new TlsConnection(Client, crypto, None, Some config, defaultArg applicationProtocols [])
+            new TlsConnection(Client, crypto, None, Some config, defaultArg applicationProtocols [], None)
 
         static member CreateServer(crypto: CryptoProvider, config: ServerConfig, ?applicationProtocols: string list) =
-            new TlsConnection(Server, crypto, Some config, None, defaultArg applicationProtocols [])
+            new TlsConnection(Server, crypto, Some config, None, defaultArg applicationProtocols [], None)
+
+        /// A server that chooses its identity per connection. `selectCredential`
+        /// gets the requested host name exactly as sent (None without SNI), once,
+        /// on the first ClientHello; None refuses with unrecognized_name. The
+        /// config's Certificate, SignatureScheme and Sign are not used.
+        static member CreateServer(crypto: CryptoProvider, config: ServerConfig, selectCredential: string option -> Credential option, ?applicationProtocols: string list) =
+            new TlsConnection(Server, crypto, Some config, None, defaultArg applicationProtocols [], Some selectCredential)
 
         member _.Role = role
         member _.NegotiatedApplicationProtocol = applicationProtocol

@@ -224,7 +224,7 @@ let private runLoopback () =
 
     printfn "== Security regressions =="
     failures <- failures + WireRegression.run() + ProtocolRegression.run() + BoundaryRegression.run()
-    failures <- failures + NegotiationRegression.run() + X509Regression.run()
+    failures <- failures + NegotiationRegression.run() + SniRegression.run() + X509Regression.run()
 
     printfn "\nRESULT: %s (%d failure(s))" (if failures = 0 then "OK" else "FAILED") failures
     if failures = 0 then 0 else 1
@@ -425,9 +425,32 @@ let private probeServer (certPem: string) (keyPem: string) =
     tls.Write(response, 0, response.Length)
     0
 
+/// Serve `connections` handshakes, choosing <dir>/<host>.pem by requested name.
+let private probeServerSni (dir: string) (connections: int) =
+    let select (host: string option) =
+        host
+        |> Option.filter (fun name -> name |> Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '.'))
+        |> Option.map (fun name -> IO.Path.Combine(dir, name))
+        |> Option.filter (fun path -> IO.File.Exists(path + ".pem"))
+        |> Option.map (fun path ->
+            ServerCredential.ofCertificate (X509Certificate2.CreateFromPemFile(path + ".pem", path + ".key")) [])
+    let context = TlsPipeline.TlsServerContext([], select)
+    use listener = new TcpListener(IPAddress.Loopback, 0)
+    listener.Start()
+    printfn "port=%d" (listener.LocalEndpoint :?> IPEndPoint).Port
+    for _ in 1..connections do
+        use socket = listener.AcceptSocket()
+        try
+            use tls = context.AcceptAsync(socket, ReadOnlyMemory.Empty, Threading.CancellationToken.None).GetAwaiter().GetResult()
+            tls.WritePlaintextAsync(ReadOnlyMemory("pong\n"B), Threading.CancellationToken.None).AsTask().GetAwaiter().GetResult()
+            tls.CloseAsync(Threading.CancellationToken.None).AsTask().GetAwaiter().GetResult()
+        with :? Security.Authentication.AuthenticationException as ex -> printfn "refused: %s" ex.Message
+    0
+
 [<EntryPoint>]
 let main argv =
     match argv with
+    | [| "probe-server-sni"; dir; n |] -> probeServerSni dir (int n)
     | [| "probe-client"; port; anchor |] -> probeClient (int port) anchor false
     | [| "probe-client"; port; anchor; "reconnect" |] -> probeClient (int port) anchor true
     | [| "probe-server"; certPem; keyPem |] -> probeServer certPem keyPem
