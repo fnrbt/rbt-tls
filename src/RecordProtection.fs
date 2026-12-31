@@ -8,6 +8,7 @@ module RecordProtection =
 #if !RBT
     open System
     open System.Buffers
+    open System.Security.Cryptography
 #endif
     open Bytes
     open Constants
@@ -23,7 +24,6 @@ module RecordProtection =
 #if !RBT
           Cipher: IAeadCipher
           NonceBuf: byte[]
-          mutable WriteScratch: byte[]
           mutable Disposed: bool
 #endif
           mutable Seq: uint64 }
@@ -35,7 +35,6 @@ module RecordProtection =
 #if !RBT
           Cipher = aead.CreateCipher key
           NonceBuf = Array.zeroCreate<byte> iv.Length
-          WriteScratch = [||]
           Disposed = false
 #endif
           Seq = 0UL }
@@ -45,8 +44,12 @@ module RecordProtection =
         if not k.Disposed then
             k.Disposed <- true
             k.Cipher.Dispose()
+            if k.Key.Length > 0 then CryptographicOperations.ZeroMemory(Span<byte>(k.Key))
+            if k.Iv.Length > 0 then CryptographicOperations.ZeroMemory(Span<byte>(k.Iv))
+            if k.NonceBuf.Length > 0 then CryptographicOperations.ZeroMemory(Span<byte>(k.NonceBuf))
 #else
-        ignore k
+        for i = 0 to k.Key.Length - 1 do k.Key.[i] <- 0uy
+        for i = 0 to k.Iv.Length - 1 do k.Iv.[i] <- 0uy
 #endif
 
     /// per-record nonce = static IV XOR left-padded 64-bit sequence number.
@@ -61,13 +64,6 @@ module RecordProtection =
         let n = Array.copy iv
         fillNonce iv seq n
         n
-
-#if !RBT
-    let private ensureWriteScratch (k: RecordKeys) =
-        if k.WriteScratch.Length < maxFragment + 1 then
-            k.WriteScratch <- Array.zeroCreate<byte> (maxFragment + 1)
-        k.WriteScratch
-#endif
 
     /// Seal `content` of type `innerType` into a TLSCiphertext record.
     /// TLSInnerPlaintext = content || type || padding(0*). We add no padding.
@@ -87,19 +83,16 @@ module RecordProtection =
 
 #if !RBT
     /// Seal `plaintext` directly into `dest` as one or more TLSCiphertext
-    /// records (fragmenting at maxFragment), using the cached IAeadCipher and
-    /// avoiding per-record heap allocations.
+    /// records (fragmenting at maxFragment), writing plaintext straight into
+    /// `dest` and encrypting in-place via the cached IAeadCipher (1 copy total,
+    /// zero WriteScratch bounce buffer and zero per-record heap allocations).
     let protectInto (k: RecordKeys) (innerType: byte) (plaintext: ReadOnlySpan<byte>) (dest: IBufferWriter<byte>) =
         let tagLen = k.Aead.TagLength
-        let scratch = ensureWriteScratch k
         let mutable off = 0
         let mutable wroteEmpty = false
         while off < plaintext.Length || (plaintext.IsEmpty && not wroteEmpty) do
             wroteEmpty <- true
             let n = min maxFragment (plaintext.Length - off)
-            if n > 0 then
-                plaintext.Slice(off, n).CopyTo(Span<byte>(scratch, 0, n))
-            scratch.[n] <- innerType
             let innerLen = n + 1
             let cipherLen = innerLen + tagLen
             let totalLen = 5 + cipherLen
@@ -109,13 +102,18 @@ module RecordProtection =
             outSpan.[2] <- byte legacyVersionTls12
             outSpan.[3] <- byte (cipherLen >>> 8)
             outSpan.[4] <- byte cipherLen
+            let payloadSpan = outSpan.Slice(5, innerLen)
+            if n > 0 then
+                plaintext.Slice(off, n).CopyTo(payloadSpan.Slice(0, n))
+            payloadSpan.[n] <- innerType
             fillNonce k.Iv k.Seq k.NonceBuf
             let aad : ReadOnlySpan<byte> = Span<byte>.op_Implicit(outSpan.Slice(0, 5))
+            let ptIn : ReadOnlySpan<byte> = Span<byte>.op_Implicit(payloadSpan)
             k.Cipher.Seal(
                 ReadOnlySpan<byte>(k.NonceBuf),
                 aad,
-                ReadOnlySpan<byte>(scratch, 0, innerLen),
-                outSpan.Slice(5, innerLen),
+                ptIn,
+                payloadSpan,
                 outSpan.Slice(5 + innerLen, tagLen))
             k.Seq <- k.Seq + 1UL
             dest.Advance(totalLen)

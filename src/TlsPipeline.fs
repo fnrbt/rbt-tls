@@ -14,6 +14,7 @@ module TlsPipeline =
     open System.Net
     open System.Net.Sockets
     open System.Security.Authentication
+    open System.Security.Cryptography
     open System.Security.Cryptography.X509Certificates
     open System.Threading
     open System.Threading.Tasks
@@ -56,11 +57,19 @@ module TlsPipeline =
     let private maxPooledBufferBytes = 64 * 1024 * 1024
 
     /// Pooled contiguous read/write buffer implementing IBufferWriter<byte>.
-    type internal PooledBuffer(initialCapacity: int) =
+    /// Sensitive by default: zeroes rented arrays before returning to ArrayPool.
+    type internal PooledBuffer(initialCapacity: int, ?sensitive: bool) =
+        let isSensitive = defaultArg sensitive true
         let mutable buf = ArrayPool<byte>.Shared.Rent(max 4096 initialCapacity)
         let mutable readPos = 0
         let mutable writePos = 0
         let mutable disposed = false
+
+        let returnBuffer (old: byte[]) =
+            if old.Length > 0 then
+                if isSensitive then
+                    CryptographicOperations.ZeroMemory(Span<byte>(old))
+                ArrayPool<byte>.Shared.Return(old, false)
 
         let ensureFree (minBytes: int) =
             if disposed || buf.Length = 0 then
@@ -75,6 +84,8 @@ module TlsPipeline =
                     raise (InvalidOperationException("PooledBuffer maximum size exceeded"))
                 if readPos > 0 && int64 buf.Length - int64 live >= int64 minBytes then
                     Buffer.BlockCopy(buf, readPos, buf, 0, live)
+                    if isSensitive && writePos > live then
+                        CryptographicOperations.ZeroMemory(Span<byte>(buf, live, writePos - live))
                     readPos <- 0
                     writePos <- live
                 else
@@ -90,7 +101,7 @@ module TlsPipeline =
                     buf <- next
                     readPos <- 0
                     writePos <- live
-                    ArrayPool<byte>.Shared.Return(old, true)
+                    returnBuffer old
 
         member _.ReadableLength = writePos - readPos
         member _.ReadableMemory = ReadOnlyMemory<byte>(buf, readPos, writePos - readPos)
@@ -136,8 +147,7 @@ module TlsPipeline =
                     buf <- Array.empty<byte>
                     readPos <- 0
                     writePos <- 0
-                    if old.Length > 0 then
-                        ArrayPool<byte>.Shared.Return(old, true)
+                    returnBuffer old
 
     /// Full-duplex zero-copy TLS transport over a connected Socket.
     /// Reads and writes acquire independent gates so concurrent Send and Receive
