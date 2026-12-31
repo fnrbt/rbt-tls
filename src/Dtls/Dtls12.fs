@@ -633,6 +633,7 @@ module Dtls12 =
                  state <- Closed
                  timer.Stop()
                  events.Add(LocalFatalAlert desc)
+             | :? DecodeEndOfStream
              | :? System.IO.EndOfStreamException ->
                  if state <> Closed then
                      let alert = AlertProtocol.serialize { Level = AlertLevel.fatal; Description = Alert.decodeError }

@@ -101,6 +101,8 @@ module Connection =
 
 #if !RBT
     /// Default single-node strike register: a concurrent map with lazy expiry.
+    /// Entries are retained for 2 * windowMs because freshness accepts
+    /// abs(reportedAge - expectedAge) <= windowMs (spanning 2 * windowMs).
     type InMemoryAntiReplayCache(windowMs: int64) =
         let seen = System.Collections.Concurrent.ConcurrentDictionary<string, int64>()
         interface IAntiReplayCache with
@@ -108,7 +110,7 @@ module Connection =
             member _.CheckAndAdd(binder, nowMs) =
                 for kv in seen do
                     if kv.Value < nowMs then seen.TryRemove kv.Key |> ignore
-                seen.TryAdd(Bytes.toHex binder, nowMs + windowMs)
+                seen.TryAdd(Bytes.toHex binder, nowMs + 2L * windowMs)
 #endif
 
     /// What a client keeps from a NewSessionTicket so it can resume later.
@@ -819,7 +821,9 @@ module Connection =
         let serverHandleClientHello13 (ch: ClientHello) (raw: byte[]) (isSecond: bool) =
             let preceding = transcript.Bytes // PSK binder covers preceding msgs + truncated CH
             transcript.Add raw
-            earlyDataOffered <- (tryFind ExtensionType.earlyData ch.Extensions).IsSome
+            let chHasEarlyData = (tryFind ExtensionType.earlyData ch.Extensions).IsSome
+            if isSecond && chHasEarlyData then fail Alert.illegalParameter
+            earlyDataOffered <- (not isSecond) && chHasEarlyData
             // Resumption: validate any PSK offer (its binder) before suite choice.
             let pskOffer = tryAcceptPsk ch raw preceding
             let cs =
@@ -1021,6 +1025,8 @@ module Connection =
                 serverHandleClientFinished body raw
             | _ -> fail Alert.unexpectedMessage
 
+        let maxHandshakeMessageBytes = 256 * 1024
+
         let processHandshakeMessages () =
             let mutable go = true
             while go do
@@ -1028,7 +1034,9 @@ module Connection =
                     go <- false
                 else
                     let length = (int hsBuf.[1] <<< 16) ||| (int hsBuf.[2] <<< 8) ||| int hsBuf.[3]
-                    if hsBuf.Count < 4 + length then
+                    if length > maxHandshakeMessageBytes then
+                        fail Alert.decodeError
+                    elif hsBuf.Count < 4 + length then
                         go <- false
                     else
                         let raw = Array.init (4 + length) (fun i -> hsBuf.[i])
@@ -1037,6 +1045,8 @@ module Connection =
 
         let routeInner (innerType: byte) (content: byte[]) =
             if innerType = ContentType.handshake then
+                if hsBuf.Count + content.Length > maxHandshakeMessageBytes + 4 + maxFragment then
+                    fail Alert.decodeError
                 hsBuf.AddRange content
                 processHandshakeMessages ()
             elif innerType = ContentType.applicationData then
@@ -1351,6 +1361,7 @@ module Connection =
                 flushOutBuf ()
                 fatalAlert <- ValueSome desc
                 localFatal <- true
+            | :? DecodeEndOfStream
             | :? System.IO.EndOfStreamException ->
                 outBuf.Clear()
                 sendAlert AlertLevel.fatal Alert.decodeError

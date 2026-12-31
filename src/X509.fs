@@ -465,32 +465,37 @@ module X509 =
                                         let mutable eku = []
                                         let mutable san = []
                                         let mutable unhandledCrit = false
+                                        let mutable seenOids : string list = []
                                         let mutable err = ""
                                         while err = "" && listR.HasMore do
                                             let one =
                                                 listR.ReadSequence(fun e -> der {
                                                     let! oid = e.ReadOid()
-                                                    let! critical =
-                                                        match e.PeekTag() with
-                                                        | Some tag when tag = TagBoolean -> e.ReadBoolean()
-                                                        | _ -> Ok false
-                                                    let! value = e.ReadOctetString()
-                                                    match oid with
-                                                    | "2.5.29.19" ->
-                                                        let! parsed = parseBasicConstraints value
-                                                        bc <- Some parsed
-                                                    | "2.5.29.15" ->
-                                                        let! parsed = parseKeyUsage value
-                                                        ku <- Some parsed
-                                                    | "2.5.29.37" ->
-                                                        let! parsed = parseExtKeyUsage value
-                                                        eku <- parsed
-                                                    | "2.5.29.17" ->
-                                                        let! parsed = parseSan value
-                                                        san <- parsed
-                                                    | _ ->
-                                                        if critical then
-                                                            unhandledCrit <- true
+                                                    if seenOids |> List.exists (fun s -> s = oid) then
+                                                        return! Error ("X509: duplicate extension OID " + oid)
+                                                    else
+                                                        seenOids <- oid :: seenOids
+                                                        let! critical =
+                                                            match e.PeekTag() with
+                                                            | Some tag when tag = TagBoolean -> e.ReadBoolean()
+                                                            | _ -> Ok false
+                                                        let! value = e.ReadOctetString()
+                                                        match oid with
+                                                        | "2.5.29.19" ->
+                                                            let! parsed = parseBasicConstraints value
+                                                            bc <- Some parsed
+                                                        | "2.5.29.15" ->
+                                                            let! parsed = parseKeyUsage value
+                                                            ku <- Some parsed
+                                                        | "2.5.29.37" ->
+                                                            let! parsed = parseExtKeyUsage value
+                                                            eku <- parsed
+                                                        | "2.5.29.17" ->
+                                                            let! parsed = parseSan value
+                                                            san <- parsed
+                                                        | _ ->
+                                                            if critical then
+                                                                unhandledCrit <- true
                                                 })
                                             match one with
                                             | Ok () -> ()
@@ -794,46 +799,63 @@ module X509 =
         if anchors |> List.isEmpty then Error "X509: no trust anchors configured"
         elif anchors |> List.exists (fun a -> not (isCa a)) then Error "X509: trust anchor is not a CA certificate"
         else
-            match derChain with
-            | [] -> Error "X509: empty certificate chain"
-            | leafDer :: restDers ->
-                match parseCertificate leafDer with
-                | Error e -> Error e
-                | Ok leaf ->
-                    let requireServerAuth = host.IsSome
-                    if leaf.HasUnhandledCriticalExt then
-                        Error "X509: leaf has unhandled critical extension"
-                    elif not (checkValidity nowUnixSec leaf) then
-                        Error "X509: leaf certificate expired or not yet valid"
-                    elif (match leaf.KeyUsage with Some ku -> (ku &&& kuDigitalSignature) = 0 | None -> false) then
-                        Error "X509: leaf KeyUsage lacks digitalSignature"
-                    elif requireServerAuth && not (allowsServerAuth leaf) then
-                        Error "X509: leaf ExtKeyUsage lacks serverAuth"
-                    elif (match host with Some h -> not (matchesHost h leaf) | None -> false) then
-                        Error "X509: leaf certificate does not match host"
-                    else
-                        let intermediates =
-                            restDers
-                            |> List.choose (fun d -> match parseCertificate d with Ok c -> Some c | Error _ -> None)
-                        let maxDepth = 8
-                        let rec build (current: Certificate) (intermediatesUsed: int) (minExpiry: int64) (visited: byte[] list) =
-                            if intermediatesUsed > maxDepth then Error "X509: chain depth exceeded"
-                            else
-                                // Prefer direct match against an explicit trust anchor.
-                                match anchors |> List.tryFind (fun a -> issuerMatches verifySig nowUnixSec requireServerAuth intermediatesUsed current a) with
-                                | Some anchor ->
-                                    Ok (min minExpiry anchor.NotAfterUnixSec)
-                                | None ->
-                                    let candidates =
-                                        intermediates
-                                        |> List.filter (fun ic ->
-                                            not (visited |> List.exists (fun v -> bytesEqual v ic.Raw))
-                                            && issuerMatches verifySig nowUnixSec requireServerAuth intermediatesUsed current ic)
-                                    let rec tryNext = function
-                                        | [] -> Error "X509: unable to build trusted chain"
-                                        | ic :: tail ->
-                                            match build ic (intermediatesUsed + 1) (min minExpiry ic.NotAfterUnixSec) (ic.Raw :: visited) with
-                                            | Ok expiry -> Ok expiry
-                                            | Error _ -> tryNext tail
-                                    tryNext candidates
-                        build leaf 0 leaf.NotAfterUnixSec [ leaf.Raw ]
+            let maxChain = 16
+            let maxSignatures = 64
+            if List.length derChain > maxChain then
+                Error "X509: certificate chain length exceeded"
+            else
+                match derChain with
+                | [] -> Error "X509: empty certificate chain"
+                | leafDer :: restDers ->
+                    match parseCertificate leafDer with
+                    | Error e -> Error e
+                    | Ok leaf ->
+                        let requireServerAuth = host.IsSome
+                        if leaf.HasUnhandledCriticalExt then
+                            Error "X509: leaf has unhandled critical extension"
+                        elif not (checkValidity nowUnixSec leaf) then
+                            Error "X509: leaf certificate expired or not yet valid"
+                        elif (match leaf.KeyUsage with Some ku -> (ku &&& kuDigitalSignature) = 0 | None -> false) then
+                            Error "X509: leaf KeyUsage lacks digitalSignature"
+                        elif requireServerAuth && not (allowsServerAuth leaf) then
+                            Error "X509: leaf ExtKeyUsage lacks serverAuth"
+                        elif (match host with Some h -> not (matchesHost h leaf) | None -> false) then
+                            Error "X509: leaf certificate does not match host"
+                        else
+                            let intermediates =
+                                restDers
+                                |> List.choose (fun d -> match parseCertificate d with Ok c -> Some c | Error _ -> None)
+                            let maxDepth = 8
+                            let mutable sigChecks = 0
+                            let boundedVerifySig pk alg tbs sigBytes =
+                                if sigChecks >= maxSignatures then false
+                                else
+                                    sigChecks <- sigChecks + 1
+                                    verifySig pk alg tbs sigBytes
+                            let rec build (current: Certificate) (intermediatesUsed: int) (minExpiry: int64) (visited: byte[] list) =
+                                if intermediatesUsed > maxDepth then Error "X509: chain depth exceeded"
+                                elif sigChecks >= maxSignatures then Error "X509: signature verification limit exceeded"
+                                else
+                                    // Prefer direct match against an explicit trust anchor.
+                                    match anchors |> List.tryFind (fun a -> issuerMatches boundedVerifySig nowUnixSec requireServerAuth intermediatesUsed current a) with
+                                    | Some anchor ->
+                                        Ok (min minExpiry anchor.NotAfterUnixSec)
+                                    | None ->
+                                        let candidates =
+                                            intermediates
+                                            |> List.filter (fun ic ->
+                                                sigChecks < maxSignatures
+                                                && not (visited |> List.exists (fun v -> bytesEqual v ic.Raw))
+                                                && issuerMatches boundedVerifySig nowUnixSec requireServerAuth intermediatesUsed current ic)
+                                        let rec tryNext = function
+                                            | [] ->
+                                                if sigChecks >= maxSignatures then Error "X509: signature verification limit exceeded"
+                                                else Error "X509: unable to build trusted chain"
+                                            | ic :: tail ->
+                                                if sigChecks >= maxSignatures then Error "X509: signature verification limit exceeded"
+                                                else
+                                                    match build ic (intermediatesUsed + 1) (min minExpiry ic.NotAfterUnixSec) (ic.Raw :: visited) with
+                                                    | Ok expiry -> Ok expiry
+                                                    | Error _ -> tryNext tail
+                                        tryNext candidates
+                            build leaf 0 leaf.NotAfterUnixSec [ leaf.Raw ]

@@ -52,6 +52,9 @@ module TlsPipeline =
           Resume = resume
           EarlyData = None }
 
+    [<Literal>]
+    let private maxPooledBufferBytes = 64 * 1024 * 1024
+
     /// Pooled contiguous read/write buffer implementing IBufferWriter<byte>.
     type internal PooledBuffer(initialCapacity: int) =
         let mutable buf = ArrayPool<byte>.Shared.Rent(max 4096 initialCapacity)
@@ -60,25 +63,34 @@ module TlsPipeline =
         let mutable disposed = false
 
         let ensureFree (minBytes: int) =
+            if disposed || buf.Length = 0 then
+                raise (ObjectDisposedException("PooledBuffer"))
+            if minBytes < 0 then
+                raise (ArgumentOutOfRangeException("minBytes"))
             let free = buf.Length - writePos
             if free < minBytes then
                 let live = writePos - readPos
-                if readPos > 0 && buf.Length - live >= minBytes then
+                let needed64 = int64 live + int64 minBytes
+                if needed64 > int64 maxPooledBufferBytes then
+                    raise (InvalidOperationException("PooledBuffer maximum size exceeded"))
+                if readPos > 0 && int64 buf.Length - int64 live >= int64 minBytes then
                     Buffer.BlockCopy(buf, readPos, buf, 0, live)
                     readPos <- 0
                     writePos <- live
                 else
-                    let mutable nextSize = buf.Length * 2
-                    let needed = live + minBytes
-                    while nextSize < needed do nextSize <- nextSize * 2
-                    let next = ArrayPool<byte>.Shared.Rent(nextSize)
+                    let mutable nextSize64 = max 4096L (int64 buf.Length * 2L)
+                    while nextSize64 < needed64 do
+                        nextSize64 <- nextSize64 * 2L
+                    if nextSize64 > int64 maxPooledBufferBytes then
+                        nextSize64 <- int64 maxPooledBufferBytes
+                    let next = ArrayPool<byte>.Shared.Rent(int nextSize64)
                     if live > 0 then
                         Buffer.BlockCopy(buf, readPos, next, 0, live)
                     let old = buf
                     buf <- next
                     readPos <- 0
                     writePos <- live
-                    ArrayPool<byte>.Shared.Return(old)
+                    ArrayPool<byte>.Shared.Return(old, true)
 
         member _.ReadableLength = writePos - readPos
         member _.ReadableMemory = ReadOnlyMemory<byte>(buf, readPos, writePos - readPos)
@@ -122,8 +134,10 @@ module TlsPipeline =
                     disposed <- true
                     let old = buf
                     buf <- Array.empty<byte>
+                    readPos <- 0
+                    writePos <- 0
                     if old.Length > 0 then
-                        ArrayPool<byte>.Shared.Return(old)
+                        ArrayPool<byte>.Shared.Return(old, true)
 
     /// Full-duplex zero-copy TLS transport over a connected Socket.
     /// Reads and writes acquire independent gates so concurrent Send and Receive
@@ -131,6 +145,10 @@ module TlsPipeline =
     type TlsTransport internal (conn: TlsConnection, socket: Socket, onSession: (ResumableSession -> unit) option) =
         let readGate = new SemaphoreSlim(1, 1)
         let writeGate = new SemaphoreSlim(1, 1)
+        let readBufLock = obj()
+        let writeBufLock = obj()
+        let mutable readInUse = 0
+        let mutable writeInUse = 0
         let cipherIn = new PooledBuffer(maxFragment + 2048)
         let cipherOut = new PooledBuffer(maxFragment + 2048)
         let controlOut = new PooledBuffer(4096)
@@ -142,12 +160,46 @@ module TlsPipeline =
         let isDisposed () = Volatile.Read(&disposed) <> 0
         let checkOpen () = ObjectDisposedException.ThrowIf(isDisposed(), typeof<TlsTransport>)
 
+        let tryDisposeReadBuffers () =
+            lock readBufLock (fun () ->
+                if isDisposed () && readInUse = 0 then
+                    (cipherIn :> IDisposable).Dispose()
+                    (earlyPlain :> IDisposable).Dispose())
+
+        let tryDisposeWriteBuffers () =
+            lock writeBufLock (fun () ->
+                if isDisposed () && writeInUse = 0 then
+                    (cipherOut :> IDisposable).Dispose())
+
         let disposeBuffers () =
-            lock conn (fun () -> (conn :> IDisposable).Dispose())
-            (cipherIn :> IDisposable).Dispose()
-            (cipherOut :> IDisposable).Dispose()
-            (controlOut :> IDisposable).Dispose()
-            (earlyPlain :> IDisposable).Dispose()
+            lock conn (fun () ->
+                (conn :> IDisposable).Dispose()
+                (controlOut :> IDisposable).Dispose())
+            tryDisposeReadBuffers ()
+            tryDisposeWriteBuffers ()
+
+        let acquireReadBuffers () =
+            lock readBufLock (fun () ->
+                checkOpen ()
+                readInUse <- readInUse + 1)
+
+        let releaseReadBuffers () =
+            lock readBufLock (fun () ->
+                readInUse <- readInUse - 1
+                if isDisposed () && readInUse = 0 then
+                    (cipherIn :> IDisposable).Dispose()
+                    (earlyPlain :> IDisposable).Dispose())
+
+        let acquireWriteBuffers () =
+            lock writeBufLock (fun () ->
+                checkOpen ()
+                writeInUse <- writeInUse + 1)
+
+        let releaseWriteBuffers () =
+            lock writeBufLock (fun () ->
+                writeInUse <- writeInUse - 1
+                if isDisposed () && writeInUse = 0 then
+                    (cipherOut :> IDisposable).Dispose())
 
         let abortInternal () =
             if Interlocked.Exchange(&disposed, 1) = 0 then
@@ -247,27 +299,31 @@ module TlsPipeline =
         member internal this.AuthenticateAsync(preReadBytes: ReadOnlyMemory<byte>, ct: CancellationToken) : Task<TlsTransport> =
             task {
                 ct.ThrowIfCancellationRequested()
-                if not preReadBytes.IsEmpty then
-                    cipherIn.Write(preReadBytes.Span)
-                if conn.Role = Role.Client then
-                    let hello = conn.Start()
-                    if hello.Length > 0 then
-                        do! sendAllAsync (ReadOnlyMemory<byte>(hello)) ct
-                while not conn.IsHandshakeComplete && not conn.IsClosed do
-                    if cipherIn.ReadableLength = 0 then
-                        let! _ = readMoreFromSocketAsync ct
-                        ()
-                    let struct (res, reply) = processBufferedCiphertext earlyPlain
-                    do! handleSpanResult res reply ct
-                    if not conn.IsHandshakeComplete && not conn.IsClosed && res.BytesConsumed = 0 then
-                        let! _ = readMoreFromSocketAsync ct
-                        ()
-                if not conn.IsHandshakeComplete then
-                    fail "TLS peer closed during handshake"
-                ct.ThrowIfCancellationRequested()
-                authenticated <- true
-                collectTickets ()
-                return this
+                acquireReadBuffers ()
+                try
+                    if not preReadBytes.IsEmpty then
+                        cipherIn.Write(preReadBytes.Span)
+                    if conn.Role = Role.Client then
+                        let hello = conn.Start()
+                        if hello.Length > 0 then
+                            do! sendAllAsync (ReadOnlyMemory<byte>(hello)) ct
+                    while not conn.IsHandshakeComplete && not conn.IsClosed do
+                        if cipherIn.ReadableLength = 0 then
+                            let! _ = readMoreFromSocketAsync ct
+                            ()
+                        let struct (res, reply) = processBufferedCiphertext earlyPlain
+                        do! handleSpanResult res reply ct
+                        if not conn.IsHandshakeComplete && not conn.IsClosed && res.BytesConsumed = 0 then
+                            let! _ = readMoreFromSocketAsync ct
+                            ()
+                    if not conn.IsHandshakeComplete then
+                        fail "TLS peer closed during handshake"
+                    ct.ThrowIfCancellationRequested()
+                    authenticated <- true
+                    collectTickets ()
+                    return this
+                finally
+                    releaseReadBuffers ()
             }
 
         /// Decrypt available/incoming records directly into `plaintextOut`.
@@ -276,30 +332,33 @@ module TlsPipeline =
             ValueTask<int>(task {
                 do! readGate.WaitAsync(ct).ConfigureAwait(false)
                 try
-                    checkOpen ()
-                    let mutable written = 0
-                    if earlyPlain.ReadableLength > 0 then
-                        let n = earlyPlain.ReadableLength
-                        let dst = plaintextOut.GetSpan(n)
-                        earlyPlain.ReadableSpan.CopyTo(dst)
-                        plaintextOut.Advance(n)
-                        earlyPlain.Clear()
-                        written <- n
-                    let mutable keepGoing = written = 0
-                    while keepGoing && written = 0 && not peerClosed do
-                        if cipherIn.ReadableLength > 0 then
-                            let struct (res, reply) = processBufferedCiphertext plaintextOut
-                            do! handleSpanResult res reply ct
-                            written <- res.PlaintextWritten
-                            if written > 0 || peerClosed then
-                                keepGoing <- false
-                            elif res.BytesConsumed = 0 then
+                    acquireReadBuffers ()
+                    try
+                        let mutable written = 0
+                        if earlyPlain.ReadableLength > 0 then
+                            let n = earlyPlain.ReadableLength
+                            let dst = plaintextOut.GetSpan(n)
+                            earlyPlain.ReadableSpan.CopyTo(dst)
+                            plaintextOut.Advance(n)
+                            earlyPlain.Clear()
+                            written <- n
+                        let mutable keepGoing = written = 0
+                        while keepGoing && written = 0 && not peerClosed do
+                            if cipherIn.ReadableLength > 0 then
+                                let struct (res, reply) = processBufferedCiphertext plaintextOut
+                                do! handleSpanResult res reply ct
+                                written <- res.PlaintextWritten
+                                if written > 0 || peerClosed then
+                                    keepGoing <- false
+                                elif res.BytesConsumed = 0 then
+                                    let! _ = readMoreFromSocketAsync ct
+                                    ()
+                            else
                                 let! _ = readMoreFromSocketAsync ct
                                 ()
-                        else
-                            let! _ = readMoreFromSocketAsync ct
-                            ()
-                    return written
+                        return written
+                    finally
+                        releaseReadBuffers ()
                 finally
                     readGate.Release() |> ignore
             })
@@ -309,20 +368,23 @@ module TlsPipeline =
             ValueTask(task {
                 do! writeGate.WaitAsync(ct).ConfigureAwait(false)
                 try
-                    checkOpen ()
-                    let mutable sent = false
+                    acquireWriteBuffers ()
                     try
-                        lock conn (fun () ->
-                            checkOpen ()
-                            if conn.IsClosed then raise (IOException("TLS connection closed"))
-                            cipherOut.Clear()
-                            conn.SendInto(data.Span, cipherOut))
-                        if cipherOut.ReadableLength > 0 then
-                            do! sendAllAsync cipherOut.ReadableMemory ct
-                            cipherOut.Clear()
-                        sent <- true
+                        let mutable sent = false
+                        try
+                            lock conn (fun () ->
+                                checkOpen ()
+                                if conn.IsClosed then raise (IOException("TLS connection closed"))
+                                cipherOut.Clear()
+                                conn.SendInto(data.Span, cipherOut))
+                            if cipherOut.ReadableLength > 0 then
+                                do! sendAllAsync cipherOut.ReadableMemory ct
+                                cipherOut.Clear()
+                            sent <- true
+                        finally
+                            if not sent && authenticated then abortInternal ()
                     finally
-                        if not sent && authenticated then abortInternal ()
+                        releaseWriteBuffers ()
                 finally
                     writeGate.Release() |> ignore
             })
@@ -333,27 +395,30 @@ module TlsPipeline =
             ValueTask(task {
                 do! writeGate.WaitAsync(ct).ConfigureAwait(false)
                 try
-                    checkOpen ()
-                    let mutable sent = false
+                    acquireWriteBuffers ()
                     try
-                        let sealAndSend (chunk: ReadOnlyMemory<byte>) =
-                            task {
-                                if not chunk.IsEmpty then
-                                    lock conn (fun () ->
-                                        checkOpen ()
-                                        if conn.IsClosed then raise (IOException("TLS connection closed"))
-                                        cipherOut.Clear()
-                                        conn.SendInto(chunk.Span, cipherOut))
-                                    if cipherOut.ReadableLength > 0 then
-                                        do! sendAllAsync cipherOut.ReadableMemory ct
-                                        cipherOut.Clear()
-                            }
-                        do! sealAndSend first
-                        for seg in rest do
-                            do! sealAndSend seg
-                        sent <- true
+                        let mutable sent = false
+                        try
+                            let sealAndSend (chunk: ReadOnlyMemory<byte>) =
+                                task {
+                                    if not chunk.IsEmpty then
+                                        lock conn (fun () ->
+                                            checkOpen ()
+                                            if conn.IsClosed then raise (IOException("TLS connection closed"))
+                                            cipherOut.Clear()
+                                            conn.SendInto(chunk.Span, cipherOut))
+                                        if cipherOut.ReadableLength > 0 then
+                                            do! sendAllAsync cipherOut.ReadableMemory ct
+                                            cipherOut.Clear()
+                                }
+                            do! sealAndSend first
+                            for seg in rest do
+                                do! sealAndSend seg
+                            sent <- true
+                        finally
+                            if not sent && authenticated then abortInternal ()
                     finally
-                        if not sent && authenticated then abortInternal ()
+                        releaseWriteBuffers ()
                 finally
                     writeGate.Release() |> ignore
             })
@@ -365,14 +430,21 @@ module TlsPipeline =
                     do! writeGate.WaitAsync(ct).ConfigureAwait(false)
                     try
                         if not (isDisposed ()) then
-                            lock conn (fun () ->
-                                if not (isDisposed ()) && not conn.IsClosed then
+                            let mutable acquired = false
+                            try
+                                acquireWriteBuffers ()
+                                acquired <- true
+                                lock conn (fun () ->
+                                    if not (isDisposed ()) && not conn.IsClosed then
+                                        cipherOut.Clear()
+                                        conn.CloseInto(cipherOut))
+                                if cipherOut.ReadableLength > 0 then
+                                    try do! sendAllAsync cipherOut.ReadableMemory ct
+                                    with _ -> ()
                                     cipherOut.Clear()
-                                    conn.CloseInto(cipherOut))
-                            if cipherOut.ReadableLength > 0 then
-                                try do! sendAllAsync cipherOut.ReadableMemory ct
-                                with _ -> ()
-                                cipherOut.Clear()
+                            with
+                            | :? ObjectDisposedException -> ()
+                            if acquired then releaseWriteBuffers ()
                     finally
                         writeGate.Release() |> ignore
             })

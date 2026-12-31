@@ -239,4 +239,24 @@ module ProtocolRegression =
             let old = { stored with IssuedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 7200001L; LifetimeSeconds = 7200u }
             let id = memory.Issue(crypto.Random, old)
             check "default store evicts expired ticket on lookup" ((memory.TryGet id).IsNone)
+
+            // Anti-replay cache retains entries for 2 * windowMs
+            let replayCache = InMemoryAntiReplayCache(10000L) :> IAntiReplayCache
+            let binder = [| 1uy; 2uy; 3uy; 4uy |]
+            check "anti-replay accepts first sighting" (replayCache.CheckAndAdd(binder, 100000L))
+            check "anti-replay rejects replay in second half of 2*windowMs" (not (replayCache.CheckAndAdd(binder, 115000L)))
+            check "anti-replay evicts only after 2*windowMs" (replayCache.CheckAndAdd(binder, 120001L))
+
+            // ReceiveInto catches DecodeEndOfStream as local fatal decode_error
+            let truncServer = TlsConnection.CreateServer(crypto, cfg)
+            let truncCh = encodePlaintext ContentType.handshake [| HandshakeType.clientHello; 0uy; 0uy; 2uy; 3uy; 3uy |]
+            let plainW = System.Buffers.ArrayBufferWriter<byte>()
+            let sendW = System.Buffers.ArrayBufferWriter<byte>()
+            let truncRes = truncServer.ReceiveInto(ReadOnlySpan<byte>(truncCh), plainW, sendW)
+            check "ReceiveInto catches DecodeEndOfStream as decode_error" (truncRes.LocalFatal && truncRes.FatalAlert = ValueSome Alert.decodeError)
+
+            // Oversized handshake header (> 256 KiB) rejected before buffering 16 MiB
+            let bigHsServer = TlsConnection.CreateServer(crypto, cfg)
+            let bigHs = encodePlaintext ContentType.handshake [| HandshakeType.clientHello; 0x05uy; 0x00uy; 0x00uy; 0uy; 0uy |]
+            check "oversized handshake message rejected with decode_error" (fatal Alert.decodeError (bigHsServer.Receive bigHs))
         failures

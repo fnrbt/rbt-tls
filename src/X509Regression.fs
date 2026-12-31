@@ -241,4 +241,17 @@ module X509Regression =
         check "X509 verifyTlsSignature RSA-PSS"
             (X509.verifyTlsSignature primVerifier rsaPss.RawData Constants.SignatureScheme.rsa_pss_rsae_sha256 data rsaSig)
 
+        // Chain length cap (> 16 certs rejected)
+        let tooLongChain = leafP256.RawData :: List.replicate 16 interCert.RawData
+        check "X509 chain length > 16 rejected" (isErr (verifyWith "host.example.test" tooLongChain))
+
+        // Signature verification budget cap (<= 64 calls)
+        let mutable sigCount = 0
+        let countingVerify pk alg tbs sigBytes =
+            sigCount <- sigCount + 1
+            false
+        let manyInters = leafP256.RawData :: List.replicate 15 interCert.RawData
+        check "X509 verifyChain caps signature verifications"
+            (isErr (X509.verifyChain countingVerify [ rootParsed ] nowSec (Some "host.example.test") manyInters) && sigCount <= 64)
+
         failures
